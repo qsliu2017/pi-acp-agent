@@ -1,6 +1,10 @@
 import { Readable } from "node:stream";
 
-import { AgentSideConnection, ndJsonStream } from "@agentclientprotocol/sdk";
+import {
+  agent as createAgentApp,
+  methods,
+  ndJsonStream,
+} from "@agentclientprotocol/sdk";
 
 // Capture the real stdout writer for ACP, then redirect every later stdout write
 // (including writes from loaded Pi extensions) to stderr. Only protocolOutput can
@@ -28,24 +32,29 @@ process.stdout.write = ((
 }) as typeof process.stdout.write;
 
 // Load Pi only after stdout is guarded.
-const { PiAcpAgent } = await import("./pi-acp-agent.js");
+const [{ PiAcpAgent }, { createAcpClient }] = await Promise.all([
+  import("./pi-acp-agent.js"),
+  import("./tools.js"),
+]);
 
 const input = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
 const stream = ndJsonStream(protocolOutput, input);
 
+let implementation: InstanceType<typeof PiAcpAgent> | undefined;
+const app = createAgentApp({ name: "pi-acp-agent" })
+  .onRequest(methods.agent.initialize, (context) => implementation!.initialize(context.params))
+  .onRequest(methods.agent.authenticate, (context) => implementation!.authenticate(context.params))
+  .onRequest(methods.agent.session.new, (context) => implementation!.newSession(context.params))
+  .onRequest(methods.agent.session.prompt, (context) => implementation!.prompt(context.params))
+  .onNotification(methods.agent.session.cancel, (context) => implementation!.cancel(context.params));
+
 try {
-  let agent: InstanceType<typeof PiAcpAgent> | undefined;
-  const connection = new AgentSideConnection(
-    (clientConnection) => {
-      agent = new PiAcpAgent(clientConnection);
-      return agent;
-    },
-    stream,
-  );
+  const connection = app.connect(stream);
+  implementation = new PiAcpAgent(createAcpClient(connection.client, connection.signal));
   try {
     await connection.closed;
   } finally {
-    await agent?.dispose();
+    await implementation.dispose();
   }
 } catch (error) {
   const message = error instanceof Error ? error.stack ?? error.message : String(error);

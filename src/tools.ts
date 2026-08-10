@@ -1,9 +1,18 @@
-import type {
-  AgentSideConnection,
-  EnvVariable,
-  SessionId,
-  TerminalHandle,
-  TerminalOutputResponse,
+import { AsyncLocalStorage } from "node:async_hooks";
+
+import {
+  methods,
+  type AgentContext,
+  type CreateTerminalRequest,
+  type EnvVariable,
+  type ReadTextFileRequest,
+  type ReadTextFileResponse,
+  type SessionId,
+  type SessionNotification,
+  type TerminalOutputResponse,
+  type WaitForTerminalExitResponse,
+  type WriteTextFileRequest,
+  type WriteTextFileResponse,
 } from "@agentclientprotocol/sdk";
 import {
   createBashToolDefinition,
@@ -20,16 +29,63 @@ import {
 const TERMINAL_POLL_INTERVAL_MS = 100;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
+export interface AcpTerminalHandle {
+  readonly terminalId: string;
+  currentOutput(): Promise<TerminalOutputResponse>;
+  waitForExit(): Promise<WaitForTerminalExitResponse>;
+  kill(): Promise<unknown>;
+  release(): Promise<unknown>;
+}
+
+export interface AcpClient {
+  readonly signal: AbortSignal;
+  sessionUpdate(params: SessionNotification): Promise<void>;
+  readTextFile(params: ReadTextFileRequest): Promise<ReadTextFileResponse>;
+  writeTextFile(params: WriteTextFileRequest): Promise<WriteTextFileResponse>;
+  createTerminal(params: CreateTerminalRequest): Promise<AcpTerminalHandle>;
+}
+
+export function createAcpClient(context: AgentContext, signal: AbortSignal): AcpClient {
+  return {
+    signal,
+    sessionUpdate: (params) => context.notify(methods.client.session.update, params),
+    readTextFile: (params) => context.request(methods.client.fs.readTextFile, params),
+    writeTextFile: (params) => context.request(methods.client.fs.writeTextFile, params),
+    async createTerminal(params) {
+      const { terminalId } = await context.request(methods.client.terminal.create, params);
+      const terminalParams = { sessionId: params.sessionId, terminalId };
+      return {
+        terminalId,
+        currentOutput: () => context.request(methods.client.terminal.output, terminalParams),
+        waitForExit: () => context.request(methods.client.terminal.waitForExit, terminalParams),
+        kill: () => context.request(methods.client.terminal.kill, terminalParams),
+        release: () => context.request(methods.client.terminal.release, terminalParams),
+      };
+    },
+  };
+}
+
 export interface AcpToolContext {
-  connection: AgentSideConnection;
+  connection: AcpClient;
   sessionId: SessionId;
   cwd: string;
+  onTerminalCreated?: (
+    toolCallId: string,
+    terminalId: string,
+    cwd: string,
+  ) => void | Promise<void>;
 }
 
 interface AcpBashOperationsOptions {
-  connection: AgentSideConnection;
+  connection: AcpClient;
   sessionId: SessionId;
   pollIntervalMs?: number;
+  getToolCallId?: () => string | undefined;
+  onTerminalCreated?: (
+    toolCallId: string,
+    terminalId: string,
+    cwd: string,
+  ) => void | Promise<void>;
 }
 
 /**
@@ -41,14 +97,20 @@ interface AcpBashOperationsOptions {
  * by finding the overlap between the old suffix and new prefix.
  */
 export class AcpBashOperations implements BashOperations {
-  readonly #connection: AgentSideConnection;
+  readonly #connection: AcpClient;
   readonly #sessionId: SessionId;
   readonly #pollIntervalMs: number;
+  readonly #getToolCallId: (() => string | undefined) | undefined;
+  readonly #onTerminalCreated:
+    | ((toolCallId: string, terminalId: string, cwd: string) => void | Promise<void>)
+    | undefined;
 
   constructor({
     connection,
     sessionId,
     pollIntervalMs = TERMINAL_POLL_INTERVAL_MS,
+    getToolCallId,
+    onTerminalCreated,
   }: AcpBashOperationsOptions) {
     if (!Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
       throw new Error("Terminal poll interval must be a positive finite number");
@@ -57,6 +119,8 @@ export class AcpBashOperations implements BashOperations {
     this.#connection = connection;
     this.#sessionId = sessionId;
     this.#pollIntervalMs = pollIntervalMs;
+    this.#getToolCallId = getToolCallId;
+    this.#onTerminalCreated = onTerminalCreated;
   }
 
   async exec(
@@ -86,6 +150,12 @@ export class AcpBashOperations implements BashOperations {
 
     let failure: unknown;
     try {
+      const toolCallId = this.#getToolCallId?.();
+      if (toolCallId !== undefined && this.#onTerminalCreated !== undefined) {
+        // Publish the terminal reference before execution can finish and release
+        // the terminal. ACP clients retain an already-attached terminal after release.
+        await this.#onTerminalCreated(toolCallId, terminal.terminalId, cwd);
+      }
       return await this.#runTerminal(terminal, onData, signal, timeout, timeoutMs);
     } catch (error) {
       failure = error;
@@ -103,7 +173,7 @@ export class AcpBashOperations implements BashOperations {
   }
 
   async #runTerminal(
-    terminal: TerminalHandle,
+    terminal: AcpTerminalHandle,
     onData: (data: Buffer) => void,
     signal: AbortSignal | undefined,
     timeout: number | undefined,
@@ -217,7 +287,12 @@ export class AcpBashOperations implements BashOperations {
  * Create Pi's standard read/bash/edit/write tools with every model-invoked I/O
  * operation delegated to the ACP client.
  */
-export function createDelegatedTools({ connection, sessionId, cwd }: AcpToolContext) {
+export function createDelegatedTools({
+  connection,
+  sessionId,
+  cwd,
+  onTerminalCreated,
+}: AcpToolContext) {
   const readFile = async (absolutePath: string): Promise<Buffer> => {
     const response = await connection.readTextFile({
       sessionId,
@@ -253,7 +328,22 @@ export function createDelegatedTools({ connection, sessionId, cwd }: AcpToolCont
     // client decides whether it can create missing parent directories.
     mkdir: async () => {},
   };
-  const bashOperations = new AcpBashOperations({ connection, sessionId });
+  // Pi passes the tool-call id to the tool definition but not to BashOperations.
+  // Keep it scoped to the current async execution so the ACP terminal created by
+  // the backend can be attached to the correct (possibly parallel) tool call.
+  const activeBashToolCall = new AsyncLocalStorage<string>();
+  const bashOperations = new AcpBashOperations({
+    connection,
+    sessionId,
+    getToolCallId: () => activeBashToolCall.getStore(),
+    ...(onTerminalCreated === undefined ? {} : { onTerminalCreated }),
+  });
+  const bashDefinition = createBashToolDefinition(cwd, { operations: bashOperations });
+  const delegatedBashDefinition = {
+    ...bashDefinition,
+    execute: (...args: Parameters<typeof bashDefinition.execute>) =>
+      activeBashToolCall.run(args[0], () => bashDefinition.execute(...args)),
+  };
 
   return [
     defineTool(
@@ -264,7 +354,7 @@ export function createDelegatedTools({ connection, sessionId, cwd }: AcpToolCont
         autoResizeImages: false,
       }),
     ),
-    defineTool(createBashToolDefinition(cwd, { operations: bashOperations })),
+    defineTool(delegatedBashDefinition),
     defineTool(createEditToolDefinition(cwd, { operations: editOperations })),
     defineTool(createWriteToolDefinition(cwd, { operations: writeOperations })),
   ];

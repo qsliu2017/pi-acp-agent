@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type {
-  AgentSideConnection,
   ReadTextFileRequest,
   SessionId,
-  TerminalHandle,
   TerminalOutputResponse,
   WaitForTerminalExitResponse,
   WriteTextFileRequest,
 } from "@agentclientprotocol/sdk";
-import { AcpBashOperations, createDelegatedTools } from "../src/tools.ts";
+import {
+  AcpBashOperations,
+  createDelegatedTools,
+  type AcpClient,
+  type AcpTerminalHandle,
+} from "../src/tools.ts";
 
 const sessionId = "session-1" as SessionId;
 
@@ -34,12 +37,12 @@ async function executeTool(
   return tool.execute("tool-call", params, undefined, undefined, undefined as never);
 }
 
-function asConnection(fake: object): AgentSideConnection {
-  return fake as AgentSideConnection;
+function asConnection(fake: object): AcpClient {
+  return fake as AcpClient;
 }
 
-function asTerminal(fake: object): TerminalHandle {
-  return fake as TerminalHandle;
+function asTerminal(fake: object): AcpTerminalHandle {
+  return fake as AcpTerminalHandle;
 }
 
 test("delegated file tools route reads, access checks, edits, and writes through ACP", async () => {
@@ -88,6 +91,7 @@ test("AcpBashOperations emits only new snapshot output and returns the normal ex
     resolveExit = resolve;
   });
   const terminal = asTerminal({
+    terminalId: "terminal-normal",
     async currentOutput(): Promise<TerminalOutputResponse> {
       const output = snapshots[Math.min(polls, snapshots.length - 1)] ?? "";
       polls += 1;
@@ -141,6 +145,7 @@ test("AcpBashOperations kills an aborted terminal, polls final output, and relea
   let kills = 0;
   let releases = 0;
   const terminal = asTerminal({
+    terminalId: "terminal-aborted",
     async currentOutput(): Promise<TerminalOutputResponse> {
       outputCalls += 1;
       if (outputCalls === 1) {
@@ -176,5 +181,49 @@ test("AcpBashOperations kills an aborted terminal, polls final output, and relea
   assert.deepEqual(chunks, ["partial", "!"]);
   assert.equal(kills, 1);
   assert.equal(outputCalls, 2);
+  assert.equal(releases, 1);
+});
+
+test("delegated bash attaches the created ACP terminal to its Pi tool call", async () => {
+  const attached: Array<{ toolCallId: string; terminalId: string; cwd: string }> = [];
+  let releases = 0;
+  const terminal = asTerminal({
+    terminalId: "terminal-delegated",
+    async currentOutput(): Promise<TerminalOutputResponse> {
+      return { output: "", truncated: false };
+    },
+    async waitForExit(): Promise<WaitForTerminalExitResponse> {
+      return { exitCode: 0 };
+    },
+    async kill() {
+      return {};
+    },
+    async release() {
+      releases += 1;
+    },
+  });
+  const connection = asConnection({
+    async createTerminal() {
+      return terminal;
+    },
+  });
+  const tools = createDelegatedTools({
+    connection,
+    sessionId,
+    cwd: "/virtual/project",
+    onTerminalCreated(toolCallId, terminalId, cwd) {
+      attached.push({ toolCallId, terminalId, cwd });
+    },
+  });
+
+  await executeTool(tools, "bash", { command: "pwd" });
+
+  assert.deepEqual(attached, [
+    {
+      toolCallId: "tool-call",
+      terminalId: "terminal-delegated",
+      cwd: "/virtual/project",
+    },
+  ]);
   assert.equal(releases, 1);
 });

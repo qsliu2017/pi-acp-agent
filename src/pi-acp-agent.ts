@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 import {
   PROTOCOL_VERSION,
   type Agent,
-  type AgentSideConnection,
   type AuthenticateRequest,
   type AuthenticateResponse,
   type CancelNotification,
@@ -18,6 +17,7 @@ import {
   type PromptResponse,
   type SessionUpdate,
   type ToolCallContent,
+  type ToolCallLocation,
   type ToolKind,
 } from "@agentclientprotocol/sdk";
 import {
@@ -28,7 +28,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 
-import { createDelegatedTools } from "./tools.js";
+import { createDelegatedTools, type AcpClient } from "./tools.js";
 
 interface ActivePrompt {
   cancelled: boolean;
@@ -57,7 +57,7 @@ export class PiAcpAgent implements Agent {
   private clientCapabilities: ClientCapabilities | undefined;
   private disposePromise?: Promise<void>;
 
-  constructor(private readonly connection: AgentSideConnection) {}
+  constructor(private readonly connection: AcpClient) {}
 
   initialize(params: InitializeRequest): InitializeResponse {
     this.clientCapabilities = params.clientCapabilities ?? {};
@@ -102,6 +102,17 @@ export class PiAcpAgent implements Agent {
       connection: this.connection,
       sessionId,
       cwd: params.cwd,
+      onTerminalCreated: async (toolCallId, terminalId) => {
+        const current = this.sessions.get(sessionId);
+        if (current === undefined || current.disposed || this.connection.signal.aborted) {
+          throw new Error("The ACP session closed before its terminal could be attached");
+        }
+        await this.enqueueUpdate(current, sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          content: [{ type: "terminal", terminalId }],
+        });
+      },
     }) as ToolDefinition<any, any, any>[];
     const sessionManager = SessionManager.create(params.cwd);
     const { session: runtime } = await createAgentSession({
@@ -269,18 +280,19 @@ export class PiAcpAgent implements Agent {
         }
         break;
       }
-      case "tool_execution_start":
+      case "tool_execution_start": {
+        const presentation = toolCallPresentation(event.toolName, event.args, managed.cwd);
         this.enqueueUpdate(managed, sessionId, {
           sessionUpdate: "tool_call",
           toolCallId: event.toolCallId,
-          title: toolTitle(event.toolName),
-          kind: toolKind(event.toolName),
+          ...presentation,
           status: "in_progress",
           rawInput: event.args,
         });
         break;
+      }
       case "tool_execution_update": {
-        const content = toolResultContent(event.partialResult);
+        const content = toolResultContent(event.toolName, event.partialResult);
         this.enqueueUpdate(managed, sessionId, {
           sessionUpdate: "tool_call_update",
           toolCallId: event.toolCallId,
@@ -291,7 +303,7 @@ export class PiAcpAgent implements Agent {
         break;
       }
       case "tool_execution_end": {
-        const content = toolResultContent(event.result);
+        const content = toolResultContent(event.toolName, event.result);
         this.enqueueUpdate(managed, sessionId, {
           sessionUpdate: "tool_call_update",
           toolCallId: event.toolCallId,
@@ -308,7 +320,7 @@ export class PiAcpAgent implements Agent {
     managed: ManagedSession,
     sessionId: string,
     update: SessionUpdate,
-  ): void {
+  ): Promise<void> {
     managed.notifications = managed.notifications
       .then(async () => {
         if (!managed.disposed && !this.connection.signal.aborted) {
@@ -322,6 +334,7 @@ export class PiAcpAgent implements Agent {
           );
         }
       });
+    return managed.notifications;
   }
 
   private requireDelegationCapabilities(): void {
@@ -431,14 +444,136 @@ function toolKind(name: string): ToolKind {
   }
 }
 
-function toolTitle(name: string): string {
+interface ToolCallPresentation {
+  title: string;
+  kind: ToolKind;
+  content?: ToolCallContent[];
+  locations?: ToolCallLocation[];
+}
+
+/** Build the user-visible ACP tool card from Pi's validated tool input. */
+export function toolCallPresentation(
+  name: string,
+  value: unknown,
+  cwd: string,
+): ToolCallPresentation {
+  const args = asRecord(value);
+  const normalizedName = name.toLowerCase();
+  const inputPath = typeof args?.path === "string" ? args.path : undefined;
+  const absolutePath = inputPath === undefined ? undefined : resolve(cwd, inputPath);
+  const displayPath = absolutePath === undefined ? undefined : displayToolPath(absolutePath, cwd);
+  const locations = absolutePath === undefined ? undefined : [{ path: absolutePath }];
+
+  switch (normalizedName) {
+    case "read":
+    case "read_file": {
+      const offset = positiveNumber(args?.offset) ?? 1;
+      const limit = positiveNumber(args?.limit);
+      const range =
+        limit !== undefined
+          ? ` (${offset} - ${offset + limit - 1})`
+          : args?.offset !== undefined
+            ? ` (from line ${offset})`
+            : "";
+      return {
+        title: `Read ${displayPath ?? "file"}${range}`,
+        kind: "read",
+        ...(locations === undefined
+          ? {}
+          : { locations: [{ ...locations[0]!, line: offset }] }),
+      };
+    }
+    case "edit": {
+      const edits = Array.isArray(args?.edits) ? args.edits : [];
+      const content: ToolCallContent[] = [];
+      if (absolutePath !== undefined) {
+        for (const edit of edits) {
+          const candidate = asRecord(edit);
+          if (
+            typeof candidate?.oldText === "string" &&
+            typeof candidate.newText === "string"
+          ) {
+            content.push({
+              type: "diff",
+              path: absolutePath,
+              oldText: candidate.oldText || null,
+              newText: candidate.newText,
+            });
+          }
+        }
+      }
+      return {
+        title: displayPath === undefined ? "Edit file" : `Edit ${displayPath}`,
+        kind: "edit",
+        ...(locations === undefined ? {} : { locations }),
+        ...(content.length === 0 ? {} : { content }),
+      };
+    }
+    case "write":
+    case "write_file": {
+      const content =
+        absolutePath !== undefined && typeof args?.content === "string"
+          ? [{ type: "diff" as const, path: absolutePath, oldText: null, newText: args.content }]
+          : undefined;
+      return {
+        title: displayPath === undefined ? "Write file" : `Write ${displayPath}`,
+        kind: "edit",
+        ...(locations === undefined ? {} : { locations }),
+        ...(content === undefined ? {} : { content }),
+      };
+    }
+    case "bash":
+    case "terminal":
+    case "execute": {
+      const command = typeof args?.command === "string" ? args.command.trim() : "";
+      return {
+        title: command || "Terminal",
+        kind: "execute",
+      };
+    }
+    default:
+      return {
+        title: fallbackToolTitle(name),
+        kind: toolKind(name),
+      };
+  }
+}
+
+function fallbackToolTitle(name: string): string {
   const words = name.replaceAll(/[_-]+/g, " ").trim();
   return words.length === 0
     ? "Running tool"
     : `${words[0]?.toUpperCase()}${words.slice(1)}`;
 }
 
-function toolResultContent(value: unknown): ToolCallContent[] | undefined {
+function displayToolPath(absolutePath: string, cwd: string): string {
+  const display = relative(cwd, absolutePath);
+  const outsideCwd = display === ".." || display.startsWith(`..${sep}`);
+  return display === "" ? "." : outsideCwd ? absolutePath : display;
+}
+
+function positiveNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function toolResultContent(name: string, value: unknown): ToolCallContent[] | undefined {
+  // Preserve structured edit/diff and terminal content sent with the initial
+  // call. ACP tool updates replace the content collection rather than append.
+  switch (name.toLowerCase()) {
+    case "bash":
+    case "terminal":
+    case "execute":
+    case "edit":
+    case "write":
+    case "write_file":
+      return undefined;
+  }
   if (typeof value !== "object" || value === null || !("content" in value)) {
     return undefined;
   }
