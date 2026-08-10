@@ -1,12 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type {
-  ReadTextFileRequest,
-  SessionId,
-  TerminalOutputResponse,
-  WaitForTerminalExitResponse,
-  WriteTextFileRequest,
-} from "@agentclientprotocol/sdk";
+import * as Acp from "@agentclientprotocol/sdk";
 import {
   AcpBashOperations,
   createDelegatedTools,
@@ -14,7 +8,7 @@ import {
   type AcpTerminalHandle,
 } from "../src/tools.ts";
 
-const sessionId = "session-1" as SessionId;
+const sessionId = "session-1" as Acp.SessionId;
 
 interface ExecutableTool {
   name: string;
@@ -46,14 +40,14 @@ function asTerminal(fake: object): AcpTerminalHandle {
 }
 
 test("delegated file tools route reads, access checks, edits, and writes through ACP", async () => {
-  const readRequests: ReadTextFileRequest[] = [];
-  const writeRequests: WriteTextFileRequest[] = [];
+  const readRequests: Acp.ReadTextFileRequest[] = [];
+  const writeRequests: Acp.WriteTextFileRequest[] = [];
   const connection = asConnection({
-    async readTextFile(params: ReadTextFileRequest) {
+    async readTextFile(params: Acp.ReadTextFileRequest) {
       readRequests.push(params);
       return { content: "alpha\nbeta" };
     },
-    async writeTextFile(params: WriteTextFileRequest) {
+    async writeTextFile(params: Acp.WriteTextFileRequest) {
       writeRequests.push(params);
       return {};
     },
@@ -86,13 +80,13 @@ test("AcpBashOperations emits only new snapshot output and returns the normal ex
   let polls = 0;
   let releases = 0;
   let kills = 0;
-  let resolveExit!: (status: WaitForTerminalExitResponse) => void;
-  const exit = new Promise<WaitForTerminalExitResponse>((resolve) => {
+  let resolveExit!: (status: Acp.WaitForTerminalExitResponse) => void;
+  const exit = new Promise<Acp.WaitForTerminalExitResponse>((resolve) => {
     resolveExit = resolve;
   });
   const terminal = asTerminal({
     terminalId: "terminal-normal",
-    async currentOutput(): Promise<TerminalOutputResponse> {
+    async currentOutput(): Promise<Acp.TerminalOutputResponse> {
       const output = snapshots[Math.min(polls, snapshots.length - 1)] ?? "";
       polls += 1;
       if (polls === 4) {
@@ -146,14 +140,14 @@ test("AcpBashOperations kills an aborted terminal, polls final output, and relea
   let releases = 0;
   const terminal = asTerminal({
     terminalId: "terminal-aborted",
-    async currentOutput(): Promise<TerminalOutputResponse> {
+    async currentOutput(): Promise<Acp.TerminalOutputResponse> {
       outputCalls += 1;
       if (outputCalls === 1) {
         queueMicrotask(() => controller.abort());
       }
       return { output: outputCalls === 1 ? "partial" : "partial!", truncated: false };
     },
-    waitForExit: () => new Promise<WaitForTerminalExitResponse>(() => {}),
+    waitForExit: () => new Promise<Acp.WaitForTerminalExitResponse>(() => {}),
     async kill() {
       kills += 1;
       return {};
@@ -189,10 +183,10 @@ test("delegated bash attaches the created ACP terminal to its Pi tool call", asy
   let releases = 0;
   const terminal = asTerminal({
     terminalId: "terminal-delegated",
-    async currentOutput(): Promise<TerminalOutputResponse> {
+    async currentOutput(): Promise<Acp.TerminalOutputResponse> {
       return { output: "", truncated: false };
     },
-    async waitForExit(): Promise<WaitForTerminalExitResponse> {
+    async waitForExit(): Promise<Acp.WaitForTerminalExitResponse> {
       return { exitCode: 0 };
     },
     async kill() {

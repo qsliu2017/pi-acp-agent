@@ -1,65 +1,42 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-import {
-  methods,
-  type AgentContext,
-  type CreateTerminalRequest,
-  type EnvVariable,
-  type ReadTextFileRequest,
-  type ReadTextFileResponse,
-  type SessionId,
-  type SessionNotification,
-  type TerminalOutputResponse,
-  type WaitForTerminalExitResponse,
-  type WriteTextFileRequest,
-  type WriteTextFileResponse,
-} from "@agentclientprotocol/sdk";
-import {
-  createBashToolDefinition,
-  createEditToolDefinition,
-  createReadToolDefinition,
-  createWriteToolDefinition,
-  defineTool,
-  type BashOperations,
-  type EditOperations,
-  type ReadOperations,
-  type WriteOperations,
-} from "@earendil-works/pi-coding-agent";
+import * as Acp from "@agentclientprotocol/sdk";
+import * as Pi from "@earendil-works/pi-coding-agent";
 
 const TERMINAL_POLL_INTERVAL_MS = 100;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 export interface AcpTerminalHandle {
   readonly terminalId: string;
-  currentOutput(): Promise<TerminalOutputResponse>;
-  waitForExit(): Promise<WaitForTerminalExitResponse>;
+  currentOutput(): Promise<Acp.TerminalOutputResponse>;
+  waitForExit(): Promise<Acp.WaitForTerminalExitResponse>;
   kill(): Promise<unknown>;
   release(): Promise<unknown>;
 }
 
 export interface AcpClient {
   readonly signal: AbortSignal;
-  sessionUpdate(params: SessionNotification): Promise<void>;
-  readTextFile(params: ReadTextFileRequest): Promise<ReadTextFileResponse>;
-  writeTextFile(params: WriteTextFileRequest): Promise<WriteTextFileResponse>;
-  createTerminal(params: CreateTerminalRequest): Promise<AcpTerminalHandle>;
+  sessionUpdate(params: Acp.SessionNotification): Promise<void>;
+  readTextFile(params: Acp.ReadTextFileRequest): Promise<Acp.ReadTextFileResponse>;
+  writeTextFile(params: Acp.WriteTextFileRequest): Promise<Acp.WriteTextFileResponse>;
+  createTerminal(params: Acp.CreateTerminalRequest): Promise<AcpTerminalHandle>;
 }
 
-export function createAcpClient(context: AgentContext, signal: AbortSignal): AcpClient {
+export function createAcpClient(context: Acp.AgentContext, signal: AbortSignal): AcpClient {
   return {
     signal,
-    sessionUpdate: (params) => context.notify(methods.client.session.update, params),
-    readTextFile: (params) => context.request(methods.client.fs.readTextFile, params),
-    writeTextFile: (params) => context.request(methods.client.fs.writeTextFile, params),
+    sessionUpdate: (params) => context.notify(Acp.methods.client.session.update, params),
+    readTextFile: (params) => context.request(Acp.methods.client.fs.readTextFile, params),
+    writeTextFile: (params) => context.request(Acp.methods.client.fs.writeTextFile, params),
     async createTerminal(params) {
-      const { terminalId } = await context.request(methods.client.terminal.create, params);
+      const { terminalId } = await context.request(Acp.methods.client.terminal.create, params);
       const terminalParams = { sessionId: params.sessionId, terminalId };
       return {
         terminalId,
-        currentOutput: () => context.request(methods.client.terminal.output, terminalParams),
-        waitForExit: () => context.request(methods.client.terminal.waitForExit, terminalParams),
-        kill: () => context.request(methods.client.terminal.kill, terminalParams),
-        release: () => context.request(methods.client.terminal.release, terminalParams),
+        currentOutput: () => context.request(Acp.methods.client.terminal.output, terminalParams),
+        waitForExit: () => context.request(Acp.methods.client.terminal.waitForExit, terminalParams),
+        kill: () => context.request(Acp.methods.client.terminal.kill, terminalParams),
+        release: () => context.request(Acp.methods.client.terminal.release, terminalParams),
       };
     },
   };
@@ -67,7 +44,7 @@ export function createAcpClient(context: AgentContext, signal: AbortSignal): Acp
 
 export interface AcpToolContext {
   connection: AcpClient;
-  sessionId: SessionId;
+  sessionId: Acp.SessionId;
   cwd: string;
   onTerminalCreated?: (
     toolCallId: string,
@@ -78,7 +55,7 @@ export interface AcpToolContext {
 
 interface AcpBashOperationsOptions {
   connection: AcpClient;
-  sessionId: SessionId;
+  sessionId: Acp.SessionId;
   pollIntervalMs?: number;
   getToolCallId?: () => string | undefined;
   onTerminalCreated?: (
@@ -96,9 +73,9 @@ interface AcpBashOperationsOptions {
  * snapshot. It also copes with a client truncating the beginning of a snapshot
  * by finding the overlap between the old suffix and new prefix.
  */
-export class AcpBashOperations implements BashOperations {
+export class AcpBashOperations implements Pi.BashOperations {
   readonly #connection: AcpClient;
-  readonly #sessionId: SessionId;
+  readonly #sessionId: Acp.SessionId;
   readonly #pollIntervalMs: number;
   readonly #getToolCallId: (() => string | undefined) | undefined;
   readonly #onTerminalCreated:
@@ -204,7 +181,7 @@ export class AcpBashOperations implements BashOperations {
         ? undefined
         : setTimeout(() => requestStop(`timeout:${String(timeout)}` as `timeout:${number}`), timeoutMs);
 
-    const emitSnapshot = (snapshot: TerminalOutputResponse): void => {
+    const emitSnapshot = (snapshot: Acp.TerminalOutputResponse): void => {
       const output = snapshot.output;
       if (output === previousOutput) {
         return;
@@ -320,9 +297,9 @@ export function createDelegatedTools({
     });
   };
 
-  const readOperations: ReadOperations = { readFile, access };
-  const editOperations: EditOperations = { readFile, writeFile, access };
-  const writeOperations: WriteOperations = {
+  const readOperations: Pi.ReadOperations = { readFile, access };
+  const editOperations: Pi.EditOperations = { readFile, writeFile, access };
+  const writeOperations: Pi.WriteOperations = {
     writeFile,
     // ACP v1 has no mkdir operation. The write itself remains delegated; the
     // client decides whether it can create missing parent directories.
@@ -338,7 +315,7 @@ export function createDelegatedTools({
     getToolCallId: () => activeBashToolCall.getStore(),
     ...(onTerminalCreated === undefined ? {} : { onTerminalCreated }),
   });
-  const bashDefinition = createBashToolDefinition(cwd, { operations: bashOperations });
+  const bashDefinition = Pi.createBashToolDefinition(cwd, { operations: bashOperations });
   const delegatedBashDefinition = {
     ...bashDefinition,
     execute: (...args: Parameters<typeof bashDefinition.execute>) =>
@@ -346,17 +323,17 @@ export function createDelegatedTools({
   };
 
   return [
-    defineTool(
-      createReadToolDefinition(cwd, {
+    Pi.defineTool(
+      Pi.createReadToolDefinition(cwd, {
         operations: readOperations,
         // ACP v1 exposes text reads only, so never interpret their UTF-8 payload
         // as locally detected image bytes.
         autoResizeImages: false,
       }),
     ),
-    defineTool(delegatedBashDefinition),
-    defineTool(createEditToolDefinition(cwd, { operations: editOperations })),
-    defineTool(createWriteToolDefinition(cwd, { operations: writeOperations })),
+    Pi.defineTool(delegatedBashDefinition),
+    Pi.defineTool(Pi.createEditToolDefinition(cwd, { operations: editOperations })),
+    Pi.defineTool(Pi.createWriteToolDefinition(cwd, { operations: writeOperations })),
   ];
 }
 
@@ -378,8 +355,8 @@ function resolveTimeoutMs(timeout: number | undefined): number | undefined {
   return timeoutMs;
 }
 
-function toAcpEnvironment(environment: NodeJS.ProcessEnv): EnvVariable[] {
-  const result: EnvVariable[] = [];
+function toAcpEnvironment(environment: NodeJS.ProcessEnv): Acp.EnvVariable[] {
+  const result: Acp.EnvVariable[] = [];
   for (const [name, value] of Object.entries(environment)) {
     if (value !== undefined) {
       result.push({ name, value });

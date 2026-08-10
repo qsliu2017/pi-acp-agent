@@ -1,44 +1,20 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
-import {
-  PROTOCOL_VERSION,
-  type Agent,
-  type AuthenticateRequest,
-  type AuthenticateResponse,
-  type CancelNotification,
-  type ClientCapabilities,
-  type ContentBlock,
-  type InitializeRequest,
-  type InitializeResponse,
-  type NewSessionRequest,
-  type NewSessionResponse,
-  type PromptRequest,
-  type PromptResponse,
-  type SessionUpdate,
-  type ToolCallContent,
-  type ToolCallLocation,
-  type ToolKind,
-} from "@agentclientprotocol/sdk";
-import {
-  createAgentSession,
-  SessionManager,
-  type AgentSession,
-  type AgentSessionEvent,
-  type ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import * as Acp from "@agentclientprotocol/sdk";
+import * as Pi from "@earendil-works/pi-coding-agent";
 
 import { createDelegatedTools, type AcpClient } from "./tools.js";
 
 interface ActivePrompt {
   cancelled: boolean;
   error?: Error;
-  stopReason: PromptResponse["stopReason"];
+  stopReason: Acp.PromptResponse["stopReason"];
 }
 
 interface ManagedSession {
   readonly cwd: string;
-  readonly runtime: AgentSession;
+  readonly runtime: Pi.AgentSession;
   unsubscribe: () => void;
   activePrompt: ActivePrompt | undefined;
   notifications: Promise<void>;
@@ -52,17 +28,17 @@ interface ManagedSession {
  * filesystem and shell tools are disabled: all workspace access is provided by
  * the delegated ACP tools from tools.ts.
  */
-export class PiAcpAgent implements Agent {
+export class PiAcpAgent implements Acp.Agent {
   private readonly sessions = new Map<string, ManagedSession>();
-  private clientCapabilities: ClientCapabilities | undefined;
+  private clientCapabilities: Acp.ClientCapabilities | undefined;
   private disposePromise?: Promise<void>;
 
   constructor(private readonly connection: AcpClient) {}
 
-  initialize(params: InitializeRequest): InitializeResponse {
+  initialize(params: Acp.InitializeRequest): Acp.InitializeResponse {
     this.clientCapabilities = params.clientCapabilities ?? {};
     return {
-      protocolVersion: PROTOCOL_VERSION,
+      protocolVersion: Acp.PROTOCOL_VERSION,
       agentCapabilities: {
         loadSession: false,
         promptCapabilities: {
@@ -77,11 +53,11 @@ export class PiAcpAgent implements Agent {
     };
   }
 
-  authenticate(_params: AuthenticateRequest): AuthenticateResponse {
+  authenticate(_params: Acp.AuthenticateRequest): Acp.AuthenticateResponse {
     return {};
   }
 
-  async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
+  async newSession(params: Acp.NewSessionRequest): Promise<Acp.NewSessionResponse> {
     this.throwIfDisposed();
 
     if (!isAbsolute(params.cwd)) {
@@ -97,7 +73,7 @@ export class PiAcpAgent implements Agent {
 
     const sessionId = randomUUID();
     // Pi's createCodingTools preserves each tool's concrete schema, while the
-    // session option currently exposes a homogeneous ToolDefinition array.
+    // session option currently exposes a homogeneous Pi.ToolDefinition array.
     const delegatedTools = createDelegatedTools({
       connection: this.connection,
       sessionId,
@@ -113,9 +89,9 @@ export class PiAcpAgent implements Agent {
           content: [{ type: "terminal", terminalId }],
         });
       },
-    }) as ToolDefinition<any, any, any>[];
-    const sessionManager = SessionManager.create(params.cwd);
-    const { session: runtime } = await createAgentSession({
+    }) as Pi.ToolDefinition<any, any, any>[];
+    const sessionManager = Pi.SessionManager.create(params.cwd);
+    const { session: runtime } = await Pi.createAgentSession({
       cwd: params.cwd,
       sessionManager,
       customTools: delegatedTools,
@@ -165,7 +141,7 @@ export class PiAcpAgent implements Agent {
     return { sessionId };
   }
 
-  async prompt(params: PromptRequest): Promise<PromptResponse> {
+  async prompt(params: Acp.PromptRequest): Promise<Acp.PromptResponse> {
     const managed = this.getSession(params.sessionId);
     if (managed.activePrompt !== undefined || managed.runtime.isStreaming) {
       throw new Error(`Session ${params.sessionId} is already processing a prompt`);
@@ -207,7 +183,7 @@ export class PiAcpAgent implements Agent {
     }
   }
 
-  async cancel(params: CancelNotification): Promise<void> {
+  async cancel(params: Acp.CancelNotification): Promise<void> {
     const managed = this.sessions.get(params.sessionId);
     if (managed === undefined || managed.disposed) return;
 
@@ -244,7 +220,7 @@ export class PiAcpAgent implements Agent {
   private translateEvent(
     sessionId: string,
     managed: ManagedSession,
-    event: AgentSessionEvent,
+    event: Pi.AgentSessionEvent,
   ): void {
     switch (event.type) {
       case "message_update": {
@@ -319,7 +295,7 @@ export class PiAcpAgent implements Agent {
   private enqueueUpdate(
     managed: ManagedSession,
     sessionId: string,
-    update: SessionUpdate,
+    update: Acp.SessionUpdate,
   ): Promise<void> {
     managed.notifications = managed.notifications
       .then(async () => {
@@ -368,7 +344,7 @@ export class PiAcpAgent implements Agent {
   }
 }
 
-function convertPrompt(prompt: ContentBlock[]): {
+function convertPrompt(prompt: Acp.ContentBlock[]): {
   text: string;
   images: Array<{ type: "image"; data: string; mimeType: string }>;
 } {
@@ -413,7 +389,7 @@ function getMessageId(
   return `${sessionId}:${message.responseId ?? message.timestamp ?? "assistant"}`;
 }
 
-function toolKind(name: string): ToolKind {
+function toolKind(name: string): Acp.ToolKind {
   switch (name.toLowerCase()) {
     case "read":
     case "read_file":
@@ -446,9 +422,9 @@ function toolKind(name: string): ToolKind {
 
 interface ToolCallPresentation {
   title: string;
-  kind: ToolKind;
-  content?: ToolCallContent[];
-  locations?: ToolCallLocation[];
+  kind: Acp.ToolKind;
+  content?: Acp.ToolCallContent[];
+  locations?: Acp.ToolCallLocation[];
 }
 
 /** Build the user-visible ACP tool card from Pi's validated tool input. */
@@ -485,7 +461,7 @@ export function toolCallPresentation(
     }
     case "edit": {
       const edits = Array.isArray(args?.edits) ? args.edits : [];
-      const content: ToolCallContent[] = [];
+      const content: Acp.ToolCallContent[] = [];
       if (absolutePath !== undefined) {
         for (const edit of edits) {
           const candidate = asRecord(edit);
@@ -562,7 +538,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function toolResultContent(name: string, value: unknown): ToolCallContent[] | undefined {
+function toolResultContent(name: string, value: unknown): Acp.ToolCallContent[] | undefined {
   // Preserve structured edit/diff and terminal content sent with the initial
   // call. ACP tool updates replace the content collection rather than append.
   switch (name.toLowerCase()) {
@@ -580,7 +556,7 @@ function toolResultContent(name: string, value: unknown): ToolCallContent[] | un
   const content = (value as { content?: unknown }).content;
   if (!Array.isArray(content)) return undefined;
 
-  const result: ToolCallContent[] = [];
+  const result: Acp.ToolCallContent[] = [];
   for (const item of content) {
     if (typeof item !== "object" || item === null || !("type" in item)) continue;
     const candidate = item as Record<string, unknown>;

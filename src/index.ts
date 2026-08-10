@@ -1,10 +1,6 @@
 import { Readable } from "node:stream";
 
-import {
-  agent as createAgentApp,
-  methods,
-  ndJsonStream,
-} from "@agentclientprotocol/sdk";
+import * as Acp from "@agentclientprotocol/sdk";
 
 // Capture the real stdout writer for ACP, then redirect every later stdout write
 // (including writes from loaded Pi extensions) to stderr. Only protocolOutput can
@@ -38,15 +34,15 @@ const [{ PiAcpAgent }, { createAcpClient }] = await Promise.all([
 ]);
 
 const input = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
-const stream = ndJsonStream(protocolOutput, input);
+const stream = Acp.ndJsonStream(protocolOutput, input);
 
 let implementation: InstanceType<typeof PiAcpAgent> | undefined;
-const app = createAgentApp({ name: "pi-acp-agent" })
-  .onRequest(methods.agent.initialize, (context) => implementation!.initialize(context.params))
-  .onRequest(methods.agent.authenticate, (context) => implementation!.authenticate(context.params))
-  .onRequest(methods.agent.session.new, (context) => implementation!.newSession(context.params))
-  .onRequest(methods.agent.session.prompt, (context) => implementation!.prompt(context.params))
-  .onNotification(methods.agent.session.cancel, (context) => implementation!.cancel(context.params));
+const app = Acp.agent({ name: "pi-acp-agent" })
+  .onRequest(Acp.methods.agent.initialize, (context) => implementation!.initialize(context.params))
+  .onRequest(Acp.methods.agent.authenticate, (context) => implementation!.authenticate(context.params))
+  .onRequest(Acp.methods.agent.session.new, (context) => implementation!.newSession(context.params))
+  .onRequest(Acp.methods.agent.session.prompt, (context) => implementation!.prompt(context.params))
+  .onNotification(Acp.methods.agent.session.cancel, (context) => implementation!.cancel(context.params));
 
 try {
   const connection = app.connect(stream);
