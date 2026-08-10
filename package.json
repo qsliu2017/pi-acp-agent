@@ -17,6 +17,8 @@
   "scripts": {
     "build": "tsup",
     "dev": "tsx src/index.ts",
+    "test": "bun test",
+    "test:node": "node --experimental-strip-types --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "check": "tsc --noEmit && tsup",
     "prepack": "npm run check"

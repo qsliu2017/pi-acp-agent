@@ -2,7 +2,7 @@
 
 An [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) agent powered by the [Pi coding agent](https://github.com/earendil-works/pi) SDK. Zed is the primary client.
 
-> Starter package only. The agent is not implemented yet.
+> Early implementation. ACP initialization, new sessions, prompts, cancellation, and delegated tools are present; session loading and full Zed compatibility are not complete.
 
 ```text
 Zed ── ACP over stdio ──► pi-acp-agent
@@ -92,6 +92,7 @@ Versions are pinned and should be upgraded deliberately.
 
 ```sh
 bun install
+bun test
 bun run check
 ```
 
@@ -101,8 +102,6 @@ Build output:
 bun run build
 node dist/index.js
 ```
-
-The executable currently exits with status 1 until implementation begins.
 
 Local Zed configuration after building:
 
