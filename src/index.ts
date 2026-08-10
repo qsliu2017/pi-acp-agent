@@ -41,6 +41,15 @@ const app = Acp.agent({ name: "pi-acp-agent" })
   .onRequest(Acp.methods.agent.initialize, (context) => implementation!.initialize(context.params))
   .onRequest(Acp.methods.agent.authenticate, (context) => implementation!.authenticate(context.params))
   .onRequest(Acp.methods.agent.session.new, (context) => implementation!.newSession(context.params))
+  .onRequest(Acp.methods.agent.session.load, (context) => implementation!.loadSession(context.params))
+  .onRequest(Acp.methods.agent.session.list, (context) => implementation!.listSessions(context.params))
+  .onRequest(Acp.methods.agent.session.delete, (context) => implementation!.deleteSession(context.params))
+  .onRequest(Acp.methods.agent.session.fork, (context) => implementation!.forkSession(context.params))
+  .onRequest(Acp.methods.agent.session.resume, (context) => implementation!.resumeSession(context.params))
+  .onRequest(Acp.methods.agent.session.close, (context) => implementation!.closeSession(context.params))
+  .onRequest(Acp.methods.agent.session.setConfigOption, (context) =>
+    implementation!.setSessionConfigOption(context.params),
+  )
   .onRequest(Acp.methods.agent.session.prompt, (context) => implementation!.prompt(context.params))
   .onNotification(Acp.methods.agent.session.cancel, (context) => implementation!.cancel(context.params));
 

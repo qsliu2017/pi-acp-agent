@@ -2,7 +2,7 @@
 
 An [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) agent powered by the [Pi coding agent](https://github.com/earendil-works/pi) SDK. Zed is the primary client.
 
-> Early implementation. ACP initialization, new sessions, prompts, cancellation, and delegated tools are present; session loading and full Zed compatibility are not complete.
+> Early implementation. ACP session lifecycle, commands, model/thinking configuration, prompts, cancellation, and delegated tools are present; MCP and full Zed compatibility are not complete.
 
 ```text
 Zed ── ACP over stdio ──► pi-acp-agent
@@ -30,16 +30,16 @@ Add another file only when it makes the implementation materially clearer.
 
 ## ACP lifecycle
 
-`PiAcpAgent` will handle:
+`PiAcpAgent` handles:
 
 - initialization and capability negotiation;
-- `session/new`, loading, listing, and persistence;
-- prompts and cancellation;
+- creating, loading, listing, resuming, forking, closing, and deleting persisted sessions;
+- history replay, prompts, commands, reload, and cancellation;
 - model and thinking-level configuration;
 - Pi message and tool events translated to ACP session updates;
-- cleanup when a session or the stdio connection closes.
+- per-session cleanup and connection-wide shutdown.
 
-Each ACP session owns a Pi `AgentSessionRuntime`, its event subscription, active terminals, cwd, and persistence metadata.
+Each ACP session owns a Pi `AgentSession`, its event subscription, delegated terminal executions, cwd, and persistence metadata.
 
 ## Delegated tools
 
@@ -120,14 +120,11 @@ Local Zed configuration after building:
 
 Use `dev: open acp logs` in Zed when testing. Release checks must also run with real Node.js/npm.
 
-## Initial implementation order
+## Current limitations
 
-1. ACP stdio transport and initialization.
-2. One Pi session with prompt and text streaming.
-3. ACP-backed read, write, and edit.
-4. ACP-backed terminal execution and cancellation.
-5. Tool updates, models, commands, and thinking levels.
-6. session persistence/loading and Zed compatibility tests.
+- Client-provided MCP servers and additional workspace directories are rejected.
+- ACP v1 delegates text files only; image file reads are not available through delegated tools.
+- Pi sessions are not discoverable across restarts until Pi has flushed their JSONL file.
 
 ## References
 

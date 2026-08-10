@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import * as Acp from "@agentclientprotocol/sdk";
 import * as Pi from "@earendil-works/pi-coding-agent";
@@ -18,6 +19,8 @@ interface ManagedSession {
   unsubscribe: () => void;
   activePrompt: ActivePrompt | undefined;
   notifications: Promise<void>;
+  configSignature: string;
+  configMutation: boolean;
   disposed: boolean;
 }
 
@@ -30,6 +33,7 @@ interface ManagedSession {
  */
 export class PiAcpAgent implements Acp.Agent {
   private readonly sessions = new Map<string, ManagedSession>();
+  private readonly sessionOpens = new Map<string, Promise<ManagedSession>>();
   private clientCapabilities: Acp.ClientCapabilities | undefined;
   private disposePromise?: Promise<void>;
 
@@ -40,10 +44,17 @@ export class PiAcpAgent implements Acp.Agent {
     return {
       protocolVersion: Acp.PROTOCOL_VERSION,
       agentCapabilities: {
-        loadSession: false,
+        loadSession: true,
         promptCapabilities: {
           image: true,
           embeddedContext: true,
+        },
+        sessionCapabilities: {
+          close: {},
+          delete: {},
+          fork: {},
+          list: {},
+          resume: {},
         },
       },
       agentInfo: {
@@ -71,80 +82,146 @@ export class PiAcpAgent implements Acp.Agent {
       throw new Error("Additional workspace directories are not supported yet");
     }
 
-    const sessionId = randomUUID();
-    // Pi's createCodingTools preserves each tool's concrete schema, while the
-    // session option currently exposes a homogeneous Pi.ToolDefinition array.
-    const delegatedTools = createDelegatedTools({
-      connection: this.connection,
-      sessionId,
-      cwd: params.cwd,
-      onTerminalCreated: async (toolCallId, terminalId) => {
-        const current = this.sessions.get(sessionId);
-        if (current === undefined || current.disposed || this.connection.signal.aborted) {
-          throw new Error("The ACP session closed before its terminal could be attached");
-        }
-        await this.enqueueUpdate(current, sessionId, {
-          sessionUpdate: "tool_call_update",
-          toolCallId,
-          content: [{ type: "terminal", terminalId }],
-        });
-      },
-    }) as Pi.ToolDefinition<any, any, any>[];
     const sessionManager = Pi.SessionManager.create(params.cwd);
-    const { session: runtime } = await Pi.createAgentSession({
-      cwd: params.cwd,
-      sessionManager,
-      customTools: delegatedTools,
-      // Suppress Pi's local read/bash/edit/write implementations. The explicit
-      // allowlist also prevents optional extension tools from being activated.
-      noTools: "builtin",
-      tools: delegatedTools.map((tool) => tool.name),
-    });
+    const sessionId = sessionManager.getSessionId();
+    const managed = await this.createManagedSession(sessionId, params.cwd, sessionManager);
+    this.scheduleSessionReady(sessionId, managed);
+    return { sessionId, configOptions: buildSessionConfigOptions(managed.runtime) };
+  }
 
-    // The connection can close while Pi is asynchronously discovering its
-    // configuration. Do not leak a runtime created after disposal began.
-    if (this.disposePromise !== undefined || this.connection.signal.aborted) {
-      runtime.dispose();
-      throw new Error("The ACP connection closed while creating the session");
+  async loadSession(params: Acp.LoadSessionRequest): Promise<Acp.LoadSessionResponse> {
+    const managed = await this.openSession(params, true);
+    return { configOptions: buildSessionConfigOptions(managed.runtime) };
+  }
+
+  async resumeSession(params: Acp.ResumeSessionRequest): Promise<Acp.ResumeSessionResponse> {
+    const managed = await this.openSession(params, false);
+    return { configOptions: buildSessionConfigOptions(managed.runtime) };
+  }
+
+  async listSessions(params: Acp.ListSessionsRequest): Promise<Acp.ListSessionsResponse> {
+    this.throwIfDisposed();
+    if (params.cursor != null) {
+      throw new Error("This agent returned no session cursor; a cursor must not be supplied");
     }
-
-    const managed: ManagedSession = {
-      cwd: params.cwd,
-      runtime,
-      unsubscribe: () => undefined,
-      activePrompt: undefined,
-      notifications: Promise.resolve(),
-      disposed: false,
+    if (params.cwd != null && !isAbsolute(params.cwd)) {
+      throw new Error(`Session cwd must be absolute: ${params.cwd}`);
+    }
+    const sessions = (params.cwd == null
+      ? await Pi.SessionManager.listAll()
+      : await Pi.SessionManager.list(params.cwd))
+      .filter((session) => isAbsolute(session.cwd))
+      .sort((left, right) => right.modified.getTime() - left.modified.getTime());
+    return {
+      sessions: sessions.map((session) => {
+        const title = session.name || conciseTitle(session.firstMessage);
+        return {
+          sessionId: session.id,
+          cwd: session.cwd || params.cwd || dirname(session.path),
+          ...(title === undefined ? {} : { title }),
+          updatedAt: session.modified.toISOString(),
+        };
+      }),
     };
-    try {
-      await runtime.bindExtensions({
-        mode: "print",
-        onError: (error) => {
-          process.stderr.write(
-            `pi-acp-agent: extension error (${error.extensionPath}): ${error.error}\n`,
-          );
-        },
-      });
-    } catch (error) {
-      runtime.dispose();
-      throw error;
-    }
-    if (this.disposePromise !== undefined || this.connection.signal.aborted) {
-      runtime.dispose();
-      throw new Error("The ACP connection closed while binding the session");
-    }
-    managed.unsubscribe = runtime.subscribe((event) => {
-      this.translateEvent(sessionId, managed, event);
-    });
-    this.sessions.set(sessionId, managed);
+  }
 
-    return { sessionId };
+  async closeSession(params: Acp.CloseSessionRequest): Promise<Acp.CloseSessionResponse> {
+    const opening = this.sessionOpens.get(params.sessionId);
+    const managed = this.sessions.get(params.sessionId) ??
+      (opening === undefined ? undefined : await opening.catch(() => undefined));
+    if (managed !== undefined) await this.disposeSession(params.sessionId, managed);
+    return {};
+  }
+
+  async deleteSession(params: Acp.DeleteSessionRequest): Promise<Acp.DeleteSessionResponse> {
+    this.throwIfDisposed();
+    const opening = this.sessionOpens.get(params.sessionId);
+    const active = this.sessions.get(params.sessionId) ??
+      (opening === undefined ? undefined : await opening.catch(() => undefined));
+    const activePath = active?.runtime.sessionFile;
+    if (active !== undefined) await this.disposeSession(params.sessionId, active);
+    const info = activePath === undefined
+      ? await this.findPersistedSession(params.sessionId)
+      : undefined;
+    const sessionPath = activePath ?? info?.path;
+    if (sessionPath === undefined) return {};
+    await rm(sessionPath, { force: true });
+    return {};
+  }
+
+  async forkSession(params: Acp.ForkSessionRequest): Promise<Acp.ForkSessionResponse> {
+    this.throwIfDisposed();
+    this.validateSessionSetup(params.cwd, params.mcpServers ?? [], params.additionalDirectories);
+    const source = await this.findPersistedSession(params.sessionId);
+    if (source === undefined) throw Acp.RequestError.resourceNotFound(params.sessionId);
+    const manager = Pi.SessionManager.forkFrom(source.path, params.cwd);
+    const sessionId = manager.getSessionId();
+    const managed = await this.createManagedSession(sessionId, params.cwd, manager);
+    this.scheduleSessionReady(sessionId, managed);
+    return { sessionId, configOptions: buildSessionConfigOptions(managed.runtime) };
+  }
+
+  async setSessionConfigOption(
+    params: Acp.SetSessionConfigOptionRequest,
+  ): Promise<Acp.SetSessionConfigOptionResponse> {
+    const managed = this.getSession(params.sessionId);
+    if (managed.activePrompt !== undefined || !managed.runtime.isIdle) {
+      throw new Error("Session configuration cannot change while Pi is busy");
+    }
+    managed.configMutation = true;
+    try {
+      if (params.configId === MODEL_CONFIG_ID) {
+        if (typeof params.value !== "string") throw new Error("Model must be a string");
+        const currentValue = modelValue(managed.runtime.model);
+        if (params.value !== currentValue) {
+          const model = managed.runtime.modelRuntime
+            .getAvailableSnapshot()
+            .find((candidate) => modelValue(candidate) === params.value);
+          if (model === undefined) throw new Error(`Unknown or unavailable model: ${params.value}`);
+          await managed.runtime.setModel(model);
+        }
+      } else if (params.configId === THINKING_CONFIG_ID) {
+        if (typeof params.value !== "string") throw new Error("Thinking level must be a string");
+        const levels = managed.runtime.getAvailableThinkingLevels() as readonly string[];
+        if (!levels.includes(params.value)) {
+          throw new Error(`Unsupported thinking level: ${params.value}`);
+        }
+        managed.runtime.setThinkingLevel(
+          params.value as Parameters<typeof managed.runtime.setThinkingLevel>[0],
+        );
+      } else {
+        throw new Error(`Unknown session config option: ${params.configId}`);
+      }
+      const configOptions = buildSessionConfigOptions(managed.runtime);
+      managed.configSignature = JSON.stringify(configOptions);
+      return { configOptions };
+    } finally {
+      managed.configMutation = false;
+    }
   }
 
   async prompt(params: Acp.PromptRequest): Promise<Acp.PromptResponse> {
     const managed = this.getSession(params.sessionId);
-    if (managed.activePrompt !== undefined || managed.runtime.isStreaming) {
+    if (managed.activePrompt !== undefined || !managed.runtime.isIdle) {
       throw new Error(`Session ${params.sessionId} is already processing a prompt`);
+    }
+
+    const command = adapterCommand(params.prompt);
+    if (command !== undefined) {
+      const active: ActivePrompt = { cancelled: false, stopReason: "end_turn" };
+      managed.activePrompt = active;
+      try {
+        await this.executeAdapterCommand(params.sessionId, managed, command);
+        return { stopReason: active.cancelled ? "cancelled" : "end_turn" };
+      } catch (error) {
+        if (active.cancelled || this.connection.signal.aborted) {
+          return { stopReason: "cancelled" };
+        }
+        throw error;
+      } finally {
+        await managed.notifications;
+        if (managed.activePrompt === active) managed.activePrompt = undefined;
+      }
     }
 
     const { text, images } = convertPrompt(params.prompt);
@@ -180,6 +257,10 @@ export class PiAcpAgent implements Acp.Agent {
       if (managed.activePrompt === active) {
         managed.activePrompt = undefined;
       }
+      await this.publishConfigOptionsIfChanged(params.sessionId, managed);
+      if (text.trimStart().startsWith("/")) {
+        await this.publishAvailableCommands(params.sessionId, managed);
+      }
     }
   }
 
@@ -197,24 +278,264 @@ export class PiAcpAgent implements Acp.Agent {
   /** Abort and release every embedded Pi runtime owned by this connection. */
   dispose(): Promise<void> {
     this.disposePromise ??= Promise.all(
-      [...this.sessions.values()].map(async (managed) => {
-        if (managed.disposed) return;
-        managed.disposed = true;
-        if (managed.activePrompt !== undefined) {
-          managed.activePrompt.cancelled = true;
-          managed.activePrompt.stopReason = "cancelled";
-        }
-        try {
-          await managed.runtime.abort();
-        } finally {
-          managed.unsubscribe();
-          managed.runtime.dispose();
-        }
-      }),
-    ).then(() => {
-      this.sessions.clear();
-    });
+      [...this.sessions].map(([sessionId, managed]) => this.disposeSession(sessionId, managed)),
+    ).then(() => undefined);
     return this.disposePromise;
+  }
+
+  private async createManagedSession(
+    sessionId: string,
+    cwd: string,
+    sessionManager: Pi.SessionManager,
+  ): Promise<ManagedSession> {
+    if (this.sessions.has(sessionId)) throw new Error(`Session ${sessionId} is already active`);
+    const delegatedTools = createDelegatedTools({
+      connection: this.connection,
+      sessionId,
+      cwd,
+      onTerminalCreated: async (toolCallId, terminalId) => {
+        const current = this.sessions.get(sessionId);
+        if (current === undefined || current.disposed || this.connection.signal.aborted) {
+          throw new Error("The ACP session closed before its terminal could be attached");
+        }
+        await this.enqueueUpdate(current, sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          content: [{ type: "terminal", terminalId }],
+        });
+      },
+    }) as Pi.ToolDefinition<any, any, any>[];
+    const { session: runtime } = await Pi.createAgentSession({
+      cwd,
+      sessionManager,
+      customTools: delegatedTools,
+      noTools: "builtin",
+      tools: delegatedTools.map((tool) => tool.name),
+    });
+    if (this.disposePromise !== undefined || this.connection.signal.aborted) {
+      runtime.dispose();
+      throw new Error("The ACP connection closed while creating the session");
+    }
+    const managed: ManagedSession = {
+      cwd,
+      runtime,
+      unsubscribe: () => undefined,
+      activePrompt: undefined,
+      notifications: Promise.resolve(),
+      configSignature: "",
+      configMutation: false,
+      disposed: false,
+    };
+    try {
+      await runtime.bindExtensions({
+        mode: "print",
+        onError: (error) => {
+          process.stderr.write(
+            `pi-acp-agent: extension error (${error.extensionPath}): ${error.error}\n`,
+          );
+        },
+      });
+    } catch (error) {
+      runtime.dispose();
+      throw error;
+    }
+    if (this.disposePromise !== undefined || this.connection.signal.aborted) {
+      runtime.dispose();
+      throw new Error("The ACP connection closed while binding the session");
+    }
+    managed.configSignature = JSON.stringify(buildSessionConfigOptions(runtime));
+    managed.unsubscribe = runtime.subscribe((event) => this.translateEvent(sessionId, managed, event));
+    this.sessions.set(sessionId, managed);
+    return managed;
+  }
+
+  private async openSession(
+    params: Acp.LoadSessionRequest | Acp.ResumeSessionRequest,
+    replay: boolean,
+  ): Promise<ManagedSession> {
+    this.throwIfDisposed();
+    this.requireDelegationCapabilities();
+    this.validateSessionSetup(params.cwd, params.mcpServers ?? [], params.additionalDirectories);
+    let managed = this.sessions.get(params.sessionId);
+    if (managed !== undefined && managed.cwd !== params.cwd) {
+      throw new Error(`Session ${params.sessionId} belongs to ${managed.cwd}, not ${params.cwd}`);
+    }
+    if (managed === undefined) {
+      let opening = this.sessionOpens.get(params.sessionId);
+      if (opening === undefined) {
+        opening = this.openPersistedSession(params.sessionId, params.cwd);
+        this.sessionOpens.set(params.sessionId, opening);
+        void opening.finally(() => {
+          if (this.sessionOpens.get(params.sessionId) === opening) {
+            this.sessionOpens.delete(params.sessionId);
+          }
+        }).catch(() => undefined);
+      }
+      managed = await opening;
+      if (managed.cwd !== params.cwd) {
+        throw new Error(`Session ${params.sessionId} belongs to ${managed.cwd}, not ${params.cwd}`);
+      }
+    }
+    if (replay) await this.replayHistory(params.sessionId, managed);
+    this.scheduleSessionReady(params.sessionId, managed);
+    return managed;
+  }
+
+  private async openPersistedSession(sessionId: string, cwd: string): Promise<ManagedSession> {
+    const info = await this.findPersistedSession(sessionId);
+    if (info === undefined) throw Acp.RequestError.resourceNotFound(sessionId);
+    if (info.cwd && resolve(info.cwd) !== resolve(cwd)) {
+      throw new Error(`Session ${sessionId} belongs to ${info.cwd}, not ${cwd}`);
+    }
+    const manager = Pi.SessionManager.open(info.path, undefined, cwd);
+    if (manager.getSessionId() !== sessionId) {
+      throw new Error(`Persisted session ${sessionId} has an inconsistent ID`);
+    }
+    return this.createManagedSession(sessionId, cwd, manager);
+  }
+
+  private validateSessionSetup(
+    cwd: string,
+    mcpServers: readonly Acp.McpServer[],
+    additionalDirectories: readonly string[] | null | undefined,
+  ): void {
+    if (!isAbsolute(cwd)) throw new Error(`Session cwd must be absolute: ${cwd}`);
+    if (mcpServers.length > 0) throw new Error("MCP servers are not supported by this agent yet");
+    if ((additionalDirectories?.length ?? 0) > 0) {
+      throw new Error("Additional workspace directories are not supported yet");
+    }
+  }
+
+  private async findPersistedSession(sessionId: string): Promise<Pi.SessionInfo | undefined> {
+    const sessions = await Pi.SessionManager.listAll();
+    return sessions.find((session) => session.id === sessionId);
+  }
+
+  private async disposeSession(sessionId: string, managed: ManagedSession): Promise<void> {
+    if (managed.disposed) return;
+    managed.disposed = true;
+    if (managed.activePrompt !== undefined) {
+      managed.activePrompt.cancelled = true;
+      managed.activePrompt.stopReason = "cancelled";
+    }
+    try {
+      await managed.runtime.abort();
+    } finally {
+      managed.unsubscribe();
+      managed.runtime.dispose();
+      if (this.sessions.get(sessionId) === managed) this.sessions.delete(sessionId);
+    }
+  }
+
+  private async executeAdapterCommand(
+    sessionId: string,
+    managed: ManagedSession,
+    command: { name: string; args: string },
+  ): Promise<void> {
+    switch (command.name) {
+      case "reload":
+        if (command.args) throw new Error("Usage: /reload");
+        await managed.runtime.reload();
+        await this.publishStartupSummary(sessionId, managed);
+        break;
+      case "compact":
+        await managed.runtime.compact(command.args || undefined);
+        await this.publishCommandOutput(sessionId, managed, "Compaction complete.");
+        break;
+      case "name":
+        if (!command.args) throw new Error("Usage: /name <session name>");
+        managed.runtime.setSessionName(command.args);
+        await this.publishCommandOutput(sessionId, managed, `Session named ${command.args}.`);
+        break;
+      case "session": {
+        if (command.args) throw new Error("Usage: /session");
+        const stats = managed.runtime.getSessionStats();
+        const model = managed.runtime.model;
+        await this.publishCommandOutput(
+          sessionId,
+          managed,
+          [
+            `Session: ${stats.sessionId}`,
+            `Model: ${model === undefined ? "none" : modelValue(model)}`,
+            `Thinking: ${managed.runtime.thinkingLevel}`,
+            `Messages: ${stats.totalMessages}`,
+            `Tokens: ${stats.tokens.total}`,
+          ].join("\n"),
+        );
+        break;
+      }
+    }
+    await this.publishAvailableCommands(sessionId, managed);
+    await this.publishConfigOptionsIfChanged(sessionId, managed);
+  }
+
+  private publishCommandOutput(
+    sessionId: string,
+    managed: ManagedSession,
+    text: string,
+  ): Promise<void> {
+    return this.enqueueUpdate(managed, sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      messageId: `${sessionId}:command:${Date.now()}`,
+      content: { type: "text", text },
+    });
+  }
+
+  private scheduleSessionReady(sessionId: string, managed: ManagedSession): void {
+    setTimeout(() => {
+      void (async () => {
+        await this.publishAvailableCommands(sessionId, managed);
+        await this.publishStartupSummary(sessionId, managed);
+      })().catch((error: unknown) => {
+        process.stderr.write(`pi-acp-agent: failed to publish session resources: ${errorMessage(error)}\n`);
+      });
+    }, 0);
+  }
+
+  private publishAvailableCommands(sessionId: string, managed: ManagedSession): Promise<void> {
+    return this.enqueueUpdate(managed, sessionId, {
+      sessionUpdate: "available_commands_update",
+      availableCommands: availableCommands(managed.runtime),
+    });
+  }
+
+  private publishStartupSummary(sessionId: string, managed: ManagedSession): Promise<void> {
+    return this.enqueueUpdate(managed, sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      messageId: `${sessionId}:startup:${Date.now()}`,
+      content: { type: "text", text: startupSummary(managed.runtime, managed.cwd) },
+    });
+  }
+
+  private publishConfigOptionsIfChanged(sessionId: string, managed: ManagedSession): Promise<void> {
+    if (managed.configMutation) return Promise.resolve();
+    const configOptions = buildSessionConfigOptions(managed.runtime);
+    const signature = JSON.stringify(configOptions);
+    if (signature === managed.configSignature) return Promise.resolve();
+    managed.configSignature = signature;
+    return this.enqueueUpdate(managed, sessionId, {
+      sessionUpdate: "config_option_update",
+      configOptions,
+    });
+  }
+
+  private async replayHistory(sessionId: string, managed: ManagedSession): Promise<void> {
+    for (const entry of managed.runtime.sessionManager.getBranch()) {
+      if (entry.type === "session_info") {
+        await this.enqueueUpdate(managed, sessionId, {
+          sessionUpdate: "session_info_update",
+          title: entry.name ?? null,
+        });
+      } else if (entry.type === "message") {
+        for (const update of replayMessage(entry.message, managed.cwd, sessionId, entry.id)) {
+          await this.enqueueUpdate(managed, sessionId, update);
+        }
+      } else if (entry.type === "custom_message" && entry.display) {
+        for (const update of replayContent(entry.content, "agent_message_chunk", entry.id)) {
+          await this.enqueueUpdate(managed, sessionId, update);
+        }
+      }
+    }
   }
 
   private translateEvent(
@@ -254,6 +575,17 @@ export class PiAcpAgent implements Acp.Agent {
             }
           }
         }
+        break;
+      }
+      case "thinking_level_changed": {
+        void this.publishConfigOptionsIfChanged(sessionId, managed);
+        break;
+      }
+      case "session_info_changed": {
+        this.enqueueUpdate(managed, sessionId, {
+          sessionUpdate: "session_info_update",
+          title: event.name ?? null,
+        });
         break;
       }
       case "tool_execution_start": {
@@ -342,6 +674,287 @@ export class PiAcpAgent implements Acp.Agent {
       throw new Error("The ACP connection is closed");
     }
   }
+}
+
+const MODEL_CONFIG_ID = "model";
+const THINKING_CONFIG_ID = "thinking_level";
+const STARTUP_HELP =
+  "Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.";
+
+export function buildSessionConfigOptions(runtime: Pi.AgentSession): Acp.SessionConfigOption[] {
+  const result: Acp.SessionConfigOption[] = [];
+  const currentModel = runtime.model;
+  if (currentModel !== undefined) {
+    const models = [...runtime.modelRuntime.getAvailableSnapshot()];
+    if (!models.some((model) => modelValue(model) === modelValue(currentModel))) {
+      models.unshift(currentModel);
+    }
+    result.push({
+      id: MODEL_CONFIG_ID,
+      name: "Model",
+      description: "Model used for subsequent Pi turns",
+      category: "model",
+      type: "select",
+      currentValue: modelValue(currentModel),
+      options: models.map((model) => ({
+        value: modelValue(model),
+        name: `${model.provider}/${model.id}`,
+        ...(model.name === model.id ? {} : { description: model.name }),
+      })),
+    });
+  }
+  const levels = currentModel === undefined
+    ? [runtime.thinkingLevel]
+    : runtime.getAvailableThinkingLevels();
+  result.push({
+    id: THINKING_CONFIG_ID,
+    name: "Thinking level",
+    description: "Reasoning effort used for subsequent Pi turns",
+    category: "thought_level",
+    type: "select",
+    currentValue: runtime.thinkingLevel,
+    options: [...new Set(levels)].map((level) => ({
+      value: level,
+      name: thinkingLevelName(level),
+    })),
+  });
+  return result;
+}
+
+export function availableCommands(runtime: Pi.AgentSession): Acp.AvailableCommand[] {
+  const commands = new Map<string, Acp.AvailableCommand>();
+  for (const command of runtime.extensionRunner.getRegisteredCommands()) {
+    commands.set(command.invocationName, {
+      name: command.invocationName,
+      description: command.description ?? `Run the ${command.invocationName} extension command`,
+    });
+  }
+  for (const prompt of runtime.promptTemplates) {
+    commands.set(prompt.name, {
+      name: prompt.name,
+      description: prompt.description,
+      ...(prompt.argumentHint === undefined ? {} : { input: { hint: prompt.argumentHint } }),
+    });
+  }
+  for (const skill of runtime.resourceLoader.getSkills().skills) {
+    const name = `skill:${skill.name}`;
+    commands.set(name, { name, description: skill.description });
+  }
+  // Adapter-owned commands take precedence over identically named resources,
+  // because prompt() intercepts them before Pi's resource expansion.
+  for (const command of [
+    { name: "reload", description: "Reload extensions, skills, prompts, themes, and context files" },
+    { name: "compact", description: "Manually compact the session context", input: { hint: "[instructions]" } },
+    { name: "name", description: "Set the session display name", input: { hint: "<session name>" } },
+    { name: "session", description: "Show session information and statistics" },
+  ] satisfies Acp.AvailableCommand[]) {
+    commands.set(command.name, command);
+  }
+  return [...commands.values()];
+}
+
+export function startupSummary(runtime: Pi.AgentSession, cwd: string): string {
+  const loader = runtime.resourceLoader;
+  const contextPaths = [
+    ...(loader.getSystemPromptSource() === undefined ? [] : [loader.getSystemPromptSource()!.path]),
+    ...loader.getAppendSystemPromptSources().map((source) => source.path),
+    ...loader.getAgentsFiles().agentsFiles.map((file) => file.path),
+  ];
+  const sections: Array<[string, string[]]> = [
+    ["Context", contextPaths.map((path) => displayResourcePath(path, cwd))],
+    ["Skills", loader.getSkills().skills.map((skill) => skill.name).sort()],
+    ["Prompts", runtime.promptTemplates.map((prompt) => `/${prompt.name}`).sort()],
+    [
+      "Extensions",
+      loader.getExtensions().extensions
+        .filter((extension) => !extension.hidden)
+        .map((extension) => compactExtensionLabel(extension.path))
+        .sort(),
+    ],
+    [
+      "Themes",
+      loader.getThemes().themes
+        .filter((theme) => theme.sourcePath !== undefined)
+        .map((theme) => theme.name ?? basename(theme.sourcePath!))
+        .sort(),
+    ],
+  ];
+  return [
+    STARTUP_HELP,
+    ...sections
+      .filter(([, items]) => items.length > 0)
+      .map(([name, items]) => `[${name}]\n  ${items.join(", ")}`),
+  ].join("\n\n");
+}
+
+function adapterCommand(
+  prompt: Acp.ContentBlock[],
+): { name: string; args: string } | undefined {
+  if (prompt.length !== 1 || prompt[0]?.type !== "text") return undefined;
+  const match = prompt[0].text.trim().match(/^\/(reload|compact|name|session)(?:\s+([\s\S]*))?$/);
+  return match?.[1] === undefined
+    ? undefined
+    : { name: match[1], args: match[2]?.trim() ?? "" };
+}
+
+function modelValue(model: { provider: string; id: string } | undefined): string {
+  return model === undefined ? "" : `${model.provider}/${model.id}`;
+}
+
+function thinkingLevelName(level: string): string {
+  const names: Record<string, string> = {
+    off: "Off",
+    minimal: "Minimal",
+    low: "Low",
+    medium: "Medium",
+    high: "High",
+    xhigh: "Extra high",
+    max: "Max",
+  };
+  return names[level] ?? level;
+}
+
+function displayResourcePath(path: string, cwd: string): string {
+  const absolute = resolve(path);
+  const fromCwd = relative(resolve(cwd), absolute);
+  if (fromCwd !== ".." && !fromCwd.startsWith(`..${sep}`) && !isAbsolute(fromCwd)) {
+    return fromCwd || ".";
+  }
+  const home = homedir();
+  return absolute === home || absolute.startsWith(`${home}${sep}`)
+    ? `~${absolute.slice(home.length)}`
+    : absolute;
+}
+
+function compactExtensionLabel(path: string): string {
+  const file = basename(path);
+  return file === "index.ts" || file === "index.js" ? basename(dirname(path)) : file;
+}
+
+function conciseTitle(value: string): string | undefined {
+  const title = value.replaceAll(/\s+/g, " ").trim();
+  if (title.length === 0) return undefined;
+  return title.length <= 80 ? title : `${title.slice(0, 77)}…`;
+}
+
+function replayMessage(
+  message: unknown,
+  cwd: string,
+  sessionId: string,
+  persistedId?: string,
+): Acp.SessionUpdate[] {
+  const candidate = asRecord(message);
+  if (candidate === undefined || typeof candidate.role !== "string") return [];
+  const timestamp = typeof candidate.timestamp === "number" ? candidate.timestamp : 0;
+  const messageId = persistedId ?? `${sessionId}:history:${timestamp}:${candidate.role}`;
+  if (candidate.role === "user") {
+    return replayContent(candidate.content, "user_message_chunk", messageId);
+  }
+  if (candidate.role === "assistant" && Array.isArray(candidate.content)) {
+    const updates: Acp.SessionUpdate[] = [];
+    for (const part of candidate.content) {
+      const item = asRecord(part);
+      if (item?.type === "text" && typeof item.text === "string") {
+        updates.push({
+          sessionUpdate: "agent_message_chunk",
+          messageId,
+          content: { type: "text", text: item.text },
+        });
+      } else if (item?.type === "thinking" && typeof item.thinking === "string") {
+        updates.push({
+          sessionUpdate: "agent_thought_chunk",
+          messageId,
+          content: { type: "text", text: item.thinking },
+        });
+      } else if (
+        item?.type === "toolCall" &&
+        typeof item.id === "string" &&
+        typeof item.name === "string"
+      ) {
+        updates.push({
+          sessionUpdate: "tool_call",
+          toolCallId: item.id,
+          ...toolCallPresentation(item.name, item.arguments, cwd),
+          status: "in_progress",
+          rawInput: item.arguments,
+        });
+      }
+    }
+    return updates;
+  }
+  if (candidate.role === "custom" && candidate.display === true) {
+    return replayContent(candidate.content, "agent_message_chunk", messageId);
+  }
+  if (
+    candidate.role === "bashExecution" &&
+    typeof candidate.command === "string" &&
+    typeof candidate.output === "string"
+  ) {
+    const toolCallId = `${messageId}:bash`;
+    return [
+      {
+        sessionUpdate: "tool_call",
+        toolCallId,
+        title: candidate.command,
+        kind: "execute",
+        status: "in_progress",
+        rawInput: { command: candidate.command },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status:
+          candidate.cancelled === true ||
+          (typeof candidate.exitCode === "number" && candidate.exitCode !== 0)
+            ? "failed"
+            : "completed",
+        content: [{ type: "content", content: { type: "text", text: candidate.output } }],
+        rawOutput: candidate,
+      },
+    ];
+  }
+  if (
+    candidate.role === "toolResult" &&
+    typeof candidate.toolCallId === "string" &&
+    typeof candidate.toolName === "string"
+  ) {
+    const content = toolResultContent(candidate.toolName, { content: candidate.content });
+    return [{
+      sessionUpdate: "tool_call_update",
+      toolCallId: candidate.toolCallId,
+      status: candidate.isError === true ? "failed" : "completed",
+      ...(content === undefined ? {} : { content }),
+      rawOutput: candidate,
+    }];
+  }
+  return [];
+}
+
+function replayContent(
+  value: unknown,
+  sessionUpdate: "user_message_chunk" | "agent_message_chunk",
+  messageId: string,
+): Acp.SessionUpdate[] {
+  const content = typeof value === "string" ? [{ type: "text", text: value }] : value;
+  if (!Array.isArray(content)) return [];
+  const updates: Acp.SessionUpdate[] = [];
+  for (const part of content) {
+    const item = asRecord(part);
+    if (item?.type === "text" && typeof item.text === "string") {
+      updates.push({ sessionUpdate, messageId, content: { type: "text", text: item.text } });
+    } else if (
+      item?.type === "image" &&
+      typeof item.data === "string" &&
+      typeof item.mimeType === "string"
+    ) {
+      updates.push({
+        sessionUpdate,
+        messageId,
+        content: { type: "image", data: item.data, mimeType: item.mimeType },
+      });
+    }
+  }
+  return updates;
 }
 
 function convertPrompt(prompt: Acp.ContentBlock[]): {
