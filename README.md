@@ -1,0 +1,138 @@
+# Pi ACP Agent
+
+An [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) agent powered by the [Pi coding agent](https://github.com/earendil-works/pi) SDK. Zed is the primary client.
+
+> Starter package only. The agent is not implemented yet.
+
+```text
+Zed ── ACP over stdio ──► pi-acp-agent
+                            ├─ ACP TypeScript SDK
+                            └─ Pi SDK
+                                ├─ agent, models, settings, sessions
+                                └─ ACP-backed coding tools
+```
+
+## Design
+
+The package embeds Pi instead of spawning the `pi` CLI. Pi remains responsible for models, authentication, prompts, skills, extensions, sessions, compaction, retries, and the agent loop.
+
+Most behavior should live in one `PiAcpAgent` class implementing the ACP agent interface. Keep the project small:
+
+```text
+src/
+  index.ts          # stdio entry point
+  pi-acp-agent.ts   # ACP lifecycle, Pi sessions, and event translation
+  tools.ts          # ACP-backed Pi tool operations
+test/
+```
+
+Add another file only when it makes the implementation materially clearer.
+
+## ACP lifecycle
+
+`PiAcpAgent` will handle:
+
+- initialization and capability negotiation;
+- `session/new`, loading, listing, and persistence;
+- prompts and cancellation;
+- model and thinking-level configuration;
+- Pi message and tool events translated to ACP session updates;
+- cleanup when a session or the stdio connection closes.
+
+Each ACP session owns a Pi `AgentSessionRuntime`, its event subscription, active terminals, cwd, and persistence metadata.
+
+## Delegated tools
+
+Use Pi's built-in tool factories and replace only their operation backends:
+
+| Pi tool | ACP client operation |
+| --- | --- |
+| `read` | `fs/read_text_file` |
+| `write` | `fs/write_text_file` |
+| `edit` | delegated read, Pi edit validation, delegated write |
+| `bash` | `terminal/*` |
+
+This preserves Pi's schemas, prompt guidance, validation, truncation, diffs, and result shapes.
+
+Delegated tools must never silently fall back to the agent process's local filesystem or shell. If Zed does not advertise a required capability, disable the tool or fail clearly.
+
+Pi's optional `grep`, `find`, and `ls` tools remain disabled initially because ACP has no matching APIs. The model can use delegated `bash` for search and listing.
+
+Terminal execution must stream new output to Pi, honor cancellation and timeout, and always release the ACP terminal.
+
+## Delegation boundary
+
+Only model-invoked coding tools are delegated. Pi may still access local files for:
+
+- `~/.pi/agent` settings and credentials;
+- session persistence;
+- extensions, skills, prompts, and context files;
+- package assets and adapter metadata.
+
+ACP v1 only delegates text files. Image reads, missing-parent behavior for writes, edit conflict detection, and Zed terminal semantics need integration tests before release.
+
+## Runtime
+
+Zed launches external agents as separate processes; it does not provide a TypeScript runtime. The published binary therefore targets Node.js `>=22.19.0`, as required by Pi.
+
+Bun is convenient for development but must not be required at runtime. Stdout is reserved for ACP JSON-RPC; diagnostics go to stderr.
+
+Runtime dependencies are intentionally limited to:
+
+```json
+{
+  "@agentclientprotocol/sdk": "1.3.0",
+  "@earendil-works/pi-coding-agent": "0.84.1"
+}
+```
+
+Versions are pinned and should be upgraded deliberately.
+
+## Development
+
+```sh
+bun install
+bun run check
+```
+
+Build output:
+
+```sh
+bun run build
+node dist/index.js
+```
+
+The executable currently exits with status 1 until implementation begins.
+
+Local Zed configuration after building:
+
+```json
+{
+  "agent_servers": {
+    "pi-acp-agent": {
+      "type": "custom",
+      "command": "node",
+      "args": ["/absolute/path/to/pi-acp-agent/dist/index.js"],
+      "env": {}
+    }
+  }
+}
+```
+
+Use `dev: open acp logs` in Zed when testing. Release checks must also run with real Node.js/npm.
+
+## Initial implementation order
+
+1. ACP stdio transport and initialization.
+2. One Pi session with prompt and text streaming.
+3. ACP-backed read, write, and edit.
+4. ACP-backed terminal execution and cancellation.
+5. Tool updates, models, commands, and thinking levels.
+6. session persistence/loading and Zed compatibility tests.
+
+## References
+
+- [ACP documentation](https://agentclientprotocol.com/)
+- [ACP TypeScript SDK](https://github.com/agentclientprotocol/typescript-sdk)
+- [Zed external agents](https://zed.dev/docs/ai/external-agents)
+- [Pi SDK documentation](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md)
