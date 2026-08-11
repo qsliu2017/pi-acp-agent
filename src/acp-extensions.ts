@@ -2,7 +2,7 @@ import * as Acp from "@agentclientprotocol/sdk";
 import * as Pi from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-/** A Pi extension factory with access to one owning ACP session. */
+/** A Pi extension with access to one owning ACP session. */
 export type AcpBackedPiExtension = ({
   sessionId,
   clientCapabilities,
@@ -36,8 +36,10 @@ export function usageUpdate(): AcpBackedPiExtension {
       };
 
       pi.on("session_start", (_event, ctx) => publish(ctx));
+      pi.on("session_tree", (_event, ctx) => publish(ctx));
       pi.on("turn_end", (_event, ctx) => publish(ctx));
       pi.on("session_compact", (_event, ctx) => publish(ctx));
+      pi.on("model_select", (_event, ctx) => publish(ctx));
     },
   });
 }

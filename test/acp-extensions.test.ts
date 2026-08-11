@@ -15,7 +15,7 @@ import type { AcpClient } from "../src/tools.ts";
 const capabilities: Acp.ClientCapabilities = {};
 const signal = new AbortController().signal;
 
-function extensionFactory(extension: Pi.InlineExtension): Pi.ExtensionFactory {
+function extensionBody(extension: Pi.InlineExtension): Pi.ExtensionFactory {
   return typeof extension === "function" ? extension : extension.factory;
 }
 
@@ -48,20 +48,30 @@ test("usageUpdate emits stable context usage and deduplicates unchanged values",
   assert.equal(typeof extension, "object");
   assert.equal(typeof extension === "object" && extension.hidden, true);
 
-  await extensionFactory(extension)({
+  await extensionBody(extension)({
     on(event: string, handler: (event: unknown, ctx: Pi.ExtensionContext) => unknown) {
       handlers.set(event, handler);
     },
   } as unknown as Pi.ExtensionAPI);
 
+  let contextUsage: Pi.ContextUsage = {
+    tokens: 120,
+    contextWindow: 4_096,
+    percent: 2.9,
+  };
   const ctx = {
-    getContextUsage: () => ({ tokens: 120, contextWindow: 4_096, percent: 2.9 }),
+    getContextUsage: () => contextUsage,
   } as unknown as Pi.ExtensionContext;
   await handlers.get("session_start")?.({}, ctx);
   await handlers.get("turn_end")?.({}, ctx);
+  contextUsage = { tokens: null, contextWindow: 4_096, percent: null };
+  await handlers.get("session_compact")?.({}, ctx);
+  contextUsage = { tokens: 120, contextWindow: 8_192, percent: 1.5 };
+  await handlers.get("model_select")?.({}, ctx);
 
   assert.deepEqual(updates, [
     { sessionUpdate: "usage_update", used: 120, size: 4_096 },
+    { sessionUpdate: "usage_update", used: 120, size: 8_192 },
   ]);
 });
 
@@ -79,7 +89,7 @@ test("clientPlan registers a full-replacement stable plan tool and replays persi
     },
   });
 
-  await extensionFactory(extension)({
+  await extensionBody(extension)({
     on(event: string, handler: (event: unknown, ctx: Pi.ExtensionContext) => unknown) {
       handlers.set(event, handler);
     },
@@ -116,13 +126,16 @@ test("clientPlan registers a full-replacement stable plan tool and replays persi
     { content: "Run checks", priority: "medium", status: "pending" },
   ] satisfies Acp.PlanEntry[];
   await tool?.execute("call-1", { entries: replacement }, signal, undefined, ctx);
+  await tool?.execute("call-2", { entries: [] }, signal, undefined, ctx);
 
   assert.deepEqual(updates, [
     { sessionUpdate: "plan", entries: persisted },
     { sessionUpdate: "plan", entries: replacement },
+    { sessionUpdate: "plan", entries: [] },
   ]);
   assert.deepEqual(appended, [
     { customType: "pi-acp-client-plan", data: replacement },
+    { customType: "pi-acp-client-plan", data: [] },
   ]);
   assert.equal(updates.some((update) => update.sessionUpdate === "plan_update"), false);
   assert.equal(updates.some((update) => update.sessionUpdate === "plan_removed"), false);

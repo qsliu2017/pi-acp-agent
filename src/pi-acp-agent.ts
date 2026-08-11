@@ -23,6 +23,7 @@ interface ActivePrompt {
 interface ManagedSession {
   readonly cwd: string;
   readonly runtime: Pi.AgentSession;
+  readonly abortController: AbortController;
   readonly getPiCommands: () => Pi.SlashCommandInfo[];
   unsubscribe: () => void;
   activePrompt: ActivePrompt | undefined;
@@ -340,14 +341,16 @@ export class PiAcpAgent implements Acp.Agent {
     if (clientCapabilities === undefined) {
       throw new Error("ACP initialize must complete before creating a session");
     }
+    const abortController = new AbortController();
     let managed: ManagedSession | undefined;
     const pendingExtensionUpdates: Acp.SessionUpdate[] = [];
     const acpExtensions = this.acpExtensions.map((extension) =>
       extension({
         sessionId,
         clientCapabilities,
-        signal: this.connection.signal,
+        signal: abortController.signal,
         update: async (update) => {
+          if (abortController.signal.aborted) return;
           if (managed === undefined) {
             pendingExtensionUpdates.push(update);
             return;
@@ -365,21 +368,39 @@ export class PiAcpAgent implements Acp.Agent {
     for (const diagnostic of services.diagnostics) {
       process.stderr.write(`pi-acp-agent: Pi ${diagnostic.type}: ${diagnostic.message}\n`);
     }
+    const acpExtensionPaths = new Set(
+      acpExtensions.map((extension, index) =>
+        typeof extension === "function"
+          ? `<inline:${index + 2}>`
+          : `<inline:${extension.name}>`,
+      ),
+    );
+    const acpToolNames = services.resourceLoader
+      .getExtensions()
+      .extensions.filter((extension) => acpExtensionPaths.has(extension.path))
+      .flatMap((extension) => [...extension.tools.keys()]);
+    const activeToolNames = [
+      ...delegatedTools.map((tool) => tool.name),
+      ...acpToolNames,
+    ];
     const { session: runtime } = await Pi.createAgentSessionFromServices({
       services,
       sessionManager,
       customTools: delegatedTools,
-      // Pi's "builtin" suppression keeps custom and extension tools active,
-      // including delegated tools and tools from ACP-backed extensions.
+      // Keep ordinary extension tools disabled: only delegated tools and tools
+      // contributed by explicitly registered ACP-backed extensions are allowed.
       noTools: "builtin",
+      tools: activeToolNames,
     });
     if (this.disposePromise !== undefined || this.connection.signal.aborted) {
+      abortController.abort();
       runtime.dispose();
       throw new Error("The ACP connection closed while creating the session");
     }
     managed = {
       cwd,
       runtime,
+      abortController,
       getPiCommands,
       unsubscribe: () => undefined,
       activePrompt: undefined,
@@ -401,10 +422,12 @@ export class PiAcpAgent implements Acp.Agent {
         },
       });
     } catch (error) {
+      abortController.abort();
       runtime.dispose();
       throw error;
     }
     if (this.disposePromise !== undefined || this.connection.signal.aborted) {
+      abortController.abort();
       runtime.dispose();
       throw new Error("The ACP connection closed while binding the session");
     }
@@ -479,6 +502,7 @@ export class PiAcpAgent implements Acp.Agent {
   private async disposeSession(sessionId: string, managed: ManagedSession): Promise<void> {
     if (managed.disposed) return;
     managed.disposed = true;
+    managed.abortController.abort();
     if (managed.activePrompt !== undefined) {
       managed.activePrompt.cancelled = true;
       managed.activePrompt.stopReason = "cancelled";

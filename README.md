@@ -43,7 +43,7 @@ Each ACP session owns a Pi `AgentSession`, its event subscription, delegated ter
 
 ### Optional ACP-backed Pi extensions
 
-`PiAcpAgent.with()` registers a factory that is instantiated independently for each ACP session and loaded through Pi's inline extension resource API. Registration must happen before `initialize()`:
+`PiAcpAgent.with()` registers an extension function that is instantiated independently for each ACP session and loaded through Pi's inline extension resource API. Registration must happen before `initialize()`:
 
 ```ts
 const agent = new PiAcpAgent(connection)
@@ -51,9 +51,9 @@ const agent = new PiAcpAgent(connection)
   .with(clientPlan());
 ```
 
-The factory receives that session's ID, client capabilities, abort signal, and an `update()` function for ACP session updates. Inline extensions remain part of Pi's normal reload lifecycle, and the adapter's hidden command observer remains registered alongside them.
+The extension function receives that session's ID, client capabilities, abort signal, and an `update()` function for ACP session updates. Inline extensions remain part of Pi's normal reload lifecycle, and the adapter's hidden command observer remains registered alongside them.
 
-Two optional factories are provided but are **not enabled by default**:
+Two optional extensions are provided but are **not enabled by default**:
 
 - `usageUpdate()` publishes Pi's public context-usage measurement as stable ACP `usage_update` notifications.
 - `clientPlan()` adds a hidden extension with a concise `client_plan` tool. It publishes stable, full-replacement ACP `plan` updates and persists its latest state in Pi session entries for reload and branch replay.
