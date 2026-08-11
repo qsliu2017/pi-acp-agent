@@ -41,6 +41,25 @@ Add another file only when it makes the implementation materially clearer.
 
 Each ACP session owns a Pi `AgentSession`, its event subscription, delegated terminal executions, cwd, and persistence metadata.
 
+### Optional ACP-backed Pi extensions
+
+`PiAcpAgent.with()` registers a factory that is instantiated independently for each ACP session and loaded through Pi's inline extension resource API. Registration must happen before `initialize()`:
+
+```ts
+const agent = new PiAcpAgent(connection)
+  .with(usageUpdate())
+  .with(clientPlan());
+```
+
+The factory receives that session's ID, client capabilities, abort signal, and an `update()` function for ACP session updates. Inline extensions remain part of Pi's normal reload lifecycle, and the adapter's hidden command observer remains registered alongside them.
+
+Two optional factories are provided but are **not enabled by default**:
+
+- `usageUpdate()` publishes Pi's public context-usage measurement as stable ACP `usage_update` notifications.
+- `clientPlan()` adds a hidden extension with a concise `client_plan` tool. It publishes stable, full-replacement ACP `plan` updates and persists its latest state in Pi session entries for reload and branch replay.
+
+Neither extension requests ACP permissions. Stable `plan` and `usage_update` updates require no client capability guard; the unstable `plan_update` and `plan_removed` variants are deliberately not used.
+
 ## Delegated tools
 
 Use Pi's built-in tool factories and replace only their operation backends:
@@ -82,7 +101,8 @@ Runtime dependencies are intentionally limited to:
 ```json
 {
   "@agentclientprotocol/sdk": "1.3.0",
-  "@earendil-works/pi-coding-agent": "0.84.1"
+  "@earendil-works/pi-coding-agent": "0.84.1",
+  "typebox": "1.3.7"
 }
 ```
 

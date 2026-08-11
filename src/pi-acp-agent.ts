@@ -5,7 +5,14 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path
 import * as Acp from "@agentclientprotocol/sdk";
 import * as Pi from "@earendil-works/pi-coding-agent";
 
+import {
+  type AcpBackedPiExtension,
+  clientPlan,
+  usageUpdate,
+} from "./acp-extensions.js";
 import { createDelegatedTools, type AcpClient } from "./tools.js";
+
+export { type AcpBackedPiExtension, clientPlan, usageUpdate } from "./acp-extensions.js";
 
 interface ActivePrompt {
   cancelled: boolean;
@@ -35,10 +42,25 @@ interface ManagedSession {
 export class PiAcpAgent implements Acp.Agent {
   private readonly sessions = new Map<string, ManagedSession>();
   private readonly sessionOpens = new Map<string, Promise<ManagedSession>>();
+  private readonly acpExtensions: AcpBackedPiExtension[] = [];
   private clientCapabilities: Acp.ClientCapabilities | undefined;
   private disposePromise?: Promise<void>;
 
   constructor(private readonly connection: AcpClient) {}
+
+  /** Register an ACP-backed extension before ACP initialization creates sessions. */
+  with(extension: AcpBackedPiExtension): this {
+    if (
+      this.clientCapabilities !== undefined ||
+      this.sessions.size > 0 ||
+      this.sessionOpens.size > 0
+    ) {
+      throw new Error("ACP-backed Pi extensions must be registered before initialization");
+    }
+    this.throwIfDisposed();
+    this.acpExtensions.push(extension);
+    return this;
+  }
 
   initialize(params: Acp.InitializeRequest): Acp.InitializeResponse {
     this.clientCapabilities = params.clientCapabilities ?? {};
@@ -314,9 +336,31 @@ export class PiAcpAgent implements Acp.Agent {
         getPiCommands = () => pi.getCommands();
       },
     };
+    const clientCapabilities = this.clientCapabilities;
+    if (clientCapabilities === undefined) {
+      throw new Error("ACP initialize must complete before creating a session");
+    }
+    let managed: ManagedSession | undefined;
+    const pendingExtensionUpdates: Acp.SessionUpdate[] = [];
+    const acpExtensions = this.acpExtensions.map((extension) =>
+      extension({
+        sessionId,
+        clientCapabilities,
+        signal: this.connection.signal,
+        update: async (update) => {
+          if (managed === undefined) {
+            pendingExtensionUpdates.push(update);
+            return;
+          }
+          await this.enqueueUpdate(managed, sessionId, update);
+        },
+      }),
+    );
     const services = await Pi.createAgentSessionServices({
       cwd,
-      resourceLoaderOptions: { extensionFactories: [commandObserver] },
+      resourceLoaderOptions: {
+        extensionFactories: [commandObserver, ...acpExtensions],
+      },
     });
     for (const diagnostic of services.diagnostics) {
       process.stderr.write(`pi-acp-agent: Pi ${diagnostic.type}: ${diagnostic.message}\n`);
@@ -325,14 +369,15 @@ export class PiAcpAgent implements Acp.Agent {
       services,
       sessionManager,
       customTools: delegatedTools,
+      // Pi's "builtin" suppression keeps custom and extension tools active,
+      // including delegated tools and tools from ACP-backed extensions.
       noTools: "builtin",
-      tools: delegatedTools.map((tool) => tool.name),
     });
     if (this.disposePromise !== undefined || this.connection.signal.aborted) {
       runtime.dispose();
       throw new Error("The ACP connection closed while creating the session");
     }
-    const managed: ManagedSession = {
+    managed = {
       cwd,
       runtime,
       getPiCommands,
@@ -343,6 +388,9 @@ export class PiAcpAgent implements Acp.Agent {
       configMutation: false,
       disposed: false,
     };
+    for (const update of pendingExtensionUpdates) {
+      await this.enqueueUpdate(managed, sessionId, update);
+    }
     try {
       await runtime.bindExtensions({
         mode: "print",
