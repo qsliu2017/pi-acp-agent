@@ -433,50 +433,6 @@ export class PiAcpAgent implements Acp.Agent {
     command: { name: string; args: string },
   ): Promise<void> {
     switch (command.name) {
-      case "model": {
-        if (!command.args) {
-          const choices = managed.runtime.modelRuntime
-            .getAvailableSnapshot()
-            .map((model) => modelValue(model));
-          await this.publishCommandOutput(
-            sessionId,
-            managed,
-            `Current model: ${modelValue(managed.runtime.model) || "none"}\nAvailable models: ${choices.join(", ") || "none"}`,
-          );
-          break;
-        }
-        const resolved = Pi.resolveCliModel({
-          cliModel: command.args,
-          modelRuntime: managed.runtime.modelRuntime,
-        });
-        if (resolved.error !== undefined) throw new Error(resolved.error);
-        if (resolved.model === undefined) throw new Error(`No model matched: ${command.args}`);
-        await managed.runtime.setModel(resolved.model);
-        if (resolved.thinkingLevel !== undefined) {
-          managed.runtime.setThinkingLevel(resolved.thinkingLevel);
-        }
-        await this.publishCommandOutput(
-          sessionId,
-          managed,
-          `Model set to ${modelValue(resolved.model)}.${resolved.warning === undefined ? "" : `\n${resolved.warning}`}`,
-        );
-        break;
-      }
-      case "export": {
-        const outputPath = quotedCommandArgument(command.args);
-        const path = outputPath?.endsWith(".jsonl")
-          ? managed.runtime.exportToJsonl(outputPath)
-          : await managed.runtime.exportToHtml(outputPath);
-        await this.publishCommandOutput(sessionId, managed, `Session exported to: ${path}`);
-        break;
-      }
-      case "copy": {
-        if (command.args) throw new Error("Usage: /copy");
-        const text = managed.runtime.getLastAssistantText();
-        if (!text) throw new Error("No agent messages to copy yet");
-        await this.publishCommandOutput(sessionId, managed, text);
-        break;
-      }
       case "reload":
         if (command.args) throw new Error("Usage: /reload");
         await managed.runtime.reload();
@@ -487,20 +443,9 @@ export class PiAcpAgent implements Acp.Agent {
         await this.publishCommandOutput(sessionId, managed, "Compaction complete.");
         break;
       case "name":
-        if (!command.args) {
-          await this.publishCommandOutput(
-            sessionId,
-            managed,
-            `Session name: ${managed.runtime.sessionName ?? "(unnamed)"}`,
-          );
-          break;
-        }
+        if (!command.args) throw new Error("Usage: /name <session name>");
         managed.runtime.setSessionName(command.args);
-        await this.publishCommandOutput(
-          sessionId,
-          managed,
-          `Session name set: ${managed.runtime.sessionName ?? command.args}`,
-        );
+        await this.publishCommandOutput(sessionId, managed, `Session named ${command.args}.`);
         break;
       case "session": {
         if (command.args) throw new Error("Usage: /session");
@@ -519,13 +464,6 @@ export class PiAcpAgent implements Acp.Agent {
         );
         break;
       }
-      default:
-        await this.publishCommandOutput(
-          sessionId,
-          managed,
-          `/${command.name} requires Pi's interactive TUI and cannot run inside an ACP session.`,
-        );
-        break;
     }
     await this.publishAvailableCommands(sessionId, managed);
     await this.publishConfigOptionsIfChanged(sessionId, managed);
@@ -743,36 +681,6 @@ const THINKING_CONFIG_ID = "thinking_level";
 const STARTUP_HELP =
   "Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.";
 
-// Pi's TUI owns these commands rather than AgentSession.prompt(). Keep the ACP
-// presentation synchronized with Pi's pinned BUILTIN_SLASH_COMMANDS list, while
-// executeAdapterCommand provides headless behavior or an explicit TUI-only result.
-const BUILTIN_COMMANDS = [
-  { name: "settings", description: "Open settings menu" },
-  { name: "model", description: "Select model", input: { hint: "<provider/model>" } },
-  { name: "scoped-models", description: "Configure models used for model cycling" },
-  { name: "export", description: "Export session as HTML or JSONL", input: { hint: "[path.html|path.jsonl]" } },
-  { name: "import", description: "Import and resume a JSONL session", input: { hint: "<path.jsonl>" } },
-  { name: "share", description: "Share session as a secret GitHub gist" },
-  { name: "copy", description: "Show the last agent message for copying" },
-  { name: "name", description: "Set or show the session display name", input: { hint: "[session name]" } },
-  { name: "session", description: "Show session information and statistics" },
-  { name: "changelog", description: "Show changelog entries" },
-  { name: "hotkeys", description: "Show Pi TUI keyboard shortcuts" },
-  { name: "fork", description: "Create a new fork from a previous user message" },
-  { name: "clone", description: "Duplicate the current session at its current position" },
-  { name: "tree", description: "Navigate the session tree" },
-  { name: "trust", description: "Save the project trust decision" },
-  { name: "login", description: "Configure provider authentication", input: { hint: "[provider]" } },
-  { name: "logout", description: "Remove provider authentication" },
-  { name: "new", description: "Start a new session" },
-  { name: "compact", description: "Manually compact the session context", input: { hint: "[instructions]" } },
-  { name: "resume", description: "Resume a different session" },
-  { name: "reload", description: "Reload extensions, skills, prompts, themes, and context files" },
-  { name: "quit", description: "Quit Pi" },
-] satisfies Acp.AvailableCommand[];
-
-const BUILTIN_COMMAND_NAMES = new Set(BUILTIN_COMMANDS.map((command) => command.name));
-
 export function buildSessionConfigOptions(runtime: Pi.AgentSession): Acp.SessionConfigOption[] {
   const result: Acp.SessionConfigOption[] = [];
   const currentModel = runtime.model;
@@ -832,9 +740,14 @@ export function availableCommands(runtime: Pi.AgentSession): Acp.AvailableComman
     const name = `skill:${skill.name}`;
     commands.set(name, { name, description: skill.description });
   }
-  // Built-ins take precedence over identically named resources because
-  // prompt() intercepts them before Pi's resource expansion.
-  for (const command of BUILTIN_COMMANDS) {
+  // Adapter-owned commands take precedence over identically named resources,
+  // because prompt() intercepts them before Pi's resource expansion.
+  for (const command of [
+    { name: "reload", description: "Reload extensions, skills, prompts, themes, and context files" },
+    { name: "compact", description: "Manually compact the session context", input: { hint: "[instructions]" } },
+    { name: "name", description: "Set the session display name", input: { hint: "<session name>" } },
+    { name: "session", description: "Show session information and statistics" },
+  ] satisfies Acp.AvailableCommand[]) {
     commands.set(command.name, command);
   }
   return [...commands.values()];
@@ -878,20 +791,10 @@ function adapterCommand(
   prompt: Acp.ContentBlock[],
 ): { name: string; args: string } | undefined {
   if (prompt.length !== 1 || prompt[0]?.type !== "text") return undefined;
-  const match = prompt[0].text.trim().match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
-  if (match?.[1] === undefined || !BUILTIN_COMMAND_NAMES.has(match[1])) return undefined;
-  return { name: match[1], args: match[2]?.trim() ?? "" };
-}
-
-function quotedCommandArgument(value: string): string | undefined {
-  if (!value) return undefined;
-  const quote = value[0];
-  if (quote === '"' || quote === "'") {
-    const end = value.indexOf(quote, 1);
-    if (end < 0) throw new Error("Unterminated quoted path");
-    return value.slice(1, end);
-  }
-  return value.split(/\s/, 1)[0];
+  const match = prompt[0].text.trim().match(/^\/(reload|compact|name|session)(?:\s+([\s\S]*))?$/);
+  return match?.[1] === undefined
+    ? undefined
+    : { name: match[1], args: match[2]?.trim() ?? "" };
 }
 
 function modelValue(model: { provider: string; id: string } | undefined): string {
