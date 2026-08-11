@@ -16,6 +16,7 @@ interface ActivePrompt {
 interface ManagedSession {
   readonly cwd: string;
   readonly runtime: Pi.AgentSession;
+  readonly getPiCommands: () => Pi.SlashCommandInfo[];
   unsubscribe: () => void;
   activePrompt: ActivePrompt | undefined;
   notifications: Promise<void>;
@@ -305,8 +306,23 @@ export class PiAcpAgent implements Acp.Agent {
         });
       },
     }) as Pi.ToolDefinition<any, any, any>[];
-    const { session: runtime } = await Pi.createAgentSession({
+    let getPiCommands = (): Pi.SlashCommandInfo[] => [];
+    const commandObserver: Pi.InlineExtension = {
+      name: "pi-acp-command-observer",
+      hidden: true,
+      factory(pi) {
+        getPiCommands = () => pi.getCommands();
+      },
+    };
+    const services = await Pi.createAgentSessionServices({
       cwd,
+      resourceLoaderOptions: { extensionFactories: [commandObserver] },
+    });
+    for (const diagnostic of services.diagnostics) {
+      process.stderr.write(`pi-acp-agent: Pi ${diagnostic.type}: ${diagnostic.message}\n`);
+    }
+    const { session: runtime } = await Pi.createAgentSessionFromServices({
+      services,
       sessionManager,
       customTools: delegatedTools,
       noTools: "builtin",
@@ -319,6 +335,7 @@ export class PiAcpAgent implements Acp.Agent {
     const managed: ManagedSession = {
       cwd,
       runtime,
+      getPiCommands,
       unsubscribe: () => undefined,
       activePrompt: undefined,
       notifications: Promise.resolve(),
@@ -495,7 +512,7 @@ export class PiAcpAgent implements Acp.Agent {
   private publishAvailableCommands(sessionId: string, managed: ManagedSession): Promise<void> {
     return this.enqueueUpdate(managed, sessionId, {
       sessionUpdate: "available_commands_update",
-      availableCommands: availableCommands(managed.runtime),
+      availableCommands: availableCommands(managed.getPiCommands()),
     });
   }
 
@@ -678,6 +695,9 @@ export class PiAcpAgent implements Acp.Agent {
 
 const MODEL_CONFIG_ID = "model";
 const THINKING_CONFIG_ID = "thinking_level";
+// Pi's startup resource formatter and onboarding text currently live inside
+// InteractiveMode and are not exported. Keep this ACP-only rendering thin and
+// source all resource discovery from the public ResourceLoader APIs below.
 const STARTUP_HELP =
   "Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.";
 
@@ -721,24 +741,13 @@ export function buildSessionConfigOptions(runtime: Pi.AgentSession): Acp.Session
   return result;
 }
 
-export function availableCommands(runtime: Pi.AgentSession): Acp.AvailableCommand[] {
+export function availableCommands(piCommands: readonly Pi.SlashCommandInfo[]): Acp.AvailableCommand[] {
   const commands = new Map<string, Acp.AvailableCommand>();
-  for (const command of runtime.extensionRunner.getRegisteredCommands()) {
-    commands.set(command.invocationName, {
-      name: command.invocationName,
-      description: command.description ?? `Run the ${command.invocationName} extension command`,
+  for (const command of piCommands) {
+    commands.set(command.name, {
+      name: command.name,
+      description: command.description ?? `Run /${command.name}`,
     });
-  }
-  for (const prompt of runtime.promptTemplates) {
-    commands.set(prompt.name, {
-      name: prompt.name,
-      description: prompt.description,
-      ...(prompt.argumentHint === undefined ? {} : { input: { hint: prompt.argumentHint } }),
-    });
-  }
-  for (const skill of runtime.resourceLoader.getSkills().skills) {
-    const name = `skill:${skill.name}`;
-    commands.set(name, { name, description: skill.description });
   }
   // Adapter-owned commands take precedence over identically named resources,
   // because prompt() intercepts them before Pi's resource expansion.

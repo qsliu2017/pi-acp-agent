@@ -22,9 +22,13 @@ function fakeRuntime(): Pi.AgentSession {
     },
     getAvailableThinkingLevels: () => ["off", "low", "high"],
     extensionRunner: {
-      getRegisteredCommands: () => [
-        { invocationName: "hello", description: "Say hello" },
-      ],
+      createContext: () => ({
+        getCommands: () => [
+          { name: "hello", description: "Say hello" },
+          { name: "review", description: "Review changes" },
+          { name: "skill:testing", description: "Test code" },
+        ],
+      }),
     },
     promptTemplates: [
       { name: "review", description: "Review changes", argumentHint: "[path]" },
@@ -104,14 +108,21 @@ test("session config options expose model and Pi-supported thinking levels", () 
   ]);
 });
 
-test("commands include adapter commands, extensions, prompts, and skills", () => {
+test("commands include adapter commands and Pi-discovered resources", () => {
+  const sourceInfo: Pi.SourceInfo = {
+    path: "/test/resource.md",
+    source: "test",
+    scope: "temporary",
+    origin: "top-level",
+  };
+  const piCommands: Pi.SlashCommandInfo[] = [
+    { name: "hello", description: "Say hello", source: "extension", sourceInfo },
+    { name: "review", description: "Review changes", source: "prompt", sourceInfo },
+    { name: "skill:testing", description: "Test code", source: "skill", sourceInfo },
+  ];
   assert.deepEqual(
-    availableCommands(fakeRuntime()).map((command) => command.name),
+    availableCommands(piCommands).map((command) => command.name),
     ["hello", "review", "skill:testing", "reload", "compact", "name", "session"],
-  );
-  assert.deepEqual(
-    availableCommands(fakeRuntime()).find((command) => command.name === "review")?.input,
-    { hint: "[path]" },
   );
 });
 
