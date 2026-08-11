@@ -41,6 +41,10 @@ Add another file only when it makes the implementation materially clearer.
 
 Each ACP session owns a Pi `AgentSession`, its event subscription, delegated terminal executions, cwd, and persistence metadata.
 
+## Commands
+
+The agent publishes Pi's complete built-in slash-command list alongside extension commands, prompt templates, and skills. Headless ACP implementations are provided for `/model`, `/export`, `/copy`, `/name`, `/session`, `/compact`, and `/reload`. Commands that fundamentally require Pi's interactive selectors or process lifecycle remain visible but return an explicit TUI-only explanation instead of being sent to the model.
+
 ## Delegated tools
 
 Use Pi's built-in tool factories and replace only their operation backends:
